@@ -1,0 +1,150 @@
+"""
+FindNest Configuration Module.
+
+Loads application settings from environment variables and .env file
+using pydantic-settings.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Project roots
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and .env file."""
+
+    model_config = SettingsConfigDict(
+        env_file=(
+            str(BACKEND_ROOT / ".env"),
+            str(PROJECT_ROOT / ".env"),
+            ".env",
+            "backend/.env",
+        ),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # ── Application ──────────────────────────────────────────────────────
+    APP_NAME: str = "FindNest"
+    APP_VERSION: str = "1.0.0"
+    APP_DESCRIPTION: str = "Lost & Found Recovery Network"
+    DEBUG: bool = False
+    ENVIRONMENT: str = "development"  # development | staging | production
+    APP_ENV: str = "development"
+    SECRET_KEY: str = "change-me-in-production-super-secret-key"
+
+    # ── Database ─────────────────────────────────────────────────────────
+    DATABASE_URL: str = "postgresql+asyncpg://findnest:findnest_dev@localhost:5432/findnest"
+    DATABASE_SYNC_URL: str = "postgresql+psycopg2://findnest:findnest_dev@localhost:5432/findnest"
+    DATABASE_URL_SYNC: str = "postgresql://findnest:findnest_dev@localhost:5432/findnest"
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 30
+    DB_ECHO: bool = False
+
+    # ── Redis ────────────────────────────────────────────────────────────
+    REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_CACHE_TTL: int = 3600
+
+    # ── JWT / Auth ───────────────────────────────────────────────────────
+    JWT_SECRET_KEY: str = "jwt-super-secret-key-change-me"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    # ── Admin Bootstrap ──────────────────────────────────────────────────
+    ADMIN_EMAIL: str = "gurunathkamashwith@gmail.com"
+    ADMIN_PASSWORD: str = "Admin@1234"
+    INITIAL_ADMIN_EMAIL: str = "gurunathkamashwith@gmail.com"
+    INITIAL_ADMIN_PASSWORD: str = "Admin@1234"
+    ADMIN_FIRST_NAME: str = "Super"
+    ADMIN_LAST_NAME: str = "Admin"
+
+    # ── SMTP / Email ─────────────────────────────────────────────────────
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = "noreply@findnest.com"
+    SMTP_FROM_NAME: str = "FindNest"
+    SMTP_TLS: bool = True
+    SMTP_SSL: bool = False
+
+    # ── Storage ──────────────────────────────────────────────────────────
+    STORAGE_BACKEND: str = "local"  # local | s3
+    UPLOAD_DIR: str = "uploads"
+    MAX_FILE_SIZE_MB: int = 10
+    ALLOWED_IMAGE_TYPES: list[str] = [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ]
+    MAX_PHOTOS_PER_REPORT: int = 5
+
+    # ── Razorpay ─────────────────────────────────────────────────────────
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
+
+    # ── AI / Matching Weights ────────────────────────────────────────────
+    AI_IMAGE_WEIGHT: float = 0.4
+    AI_TEXT_WEIGHT: float = 0.3
+    AI_LOCATION_WEIGHT: float = 0.2
+    AI_TIME_WEIGHT: float = 0.1
+    AI_MIN_CONFIDENCE: float = 0.6
+    AI_MODEL_VERSION: str = "v1.0"
+
+    # ── Rate Limiting ────────────────────────────────────────────────────
+    RATE_LIMIT_PER_MINUTE: int = 60
+    RATE_LIMIT_PER_HOUR: int = 600
+
+    # ── CORS ─────────────────────────────────────────────────────────────
+    CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173"]
+    CORS_ALLOW_CREDENTIALS: bool = True
+    CORS_ALLOW_METHODS: list[str] = ["*"]
+    CORS_ALLOW_HEADERS: list[str] = ["*"]
+
+    # ── OTP ──────────────────────────────────────────────────────────────
+    OTP_EXPIRE_MINUTES: int = 10
+    OTP_LENGTH: int = 6
+    OTP_MAX_ATTEMPTS: int = 5
+
+    # ── Reports ──────────────────────────────────────────────────────────
+    REPORT_DEFAULT_EXPIRY_DAYS: int = 90
+    MAX_REPORTS_PER_USER: int = 20
+    MAX_ACTIVE_REPORTS: int = 10
+
+    # ── Pagination ───────────────────────────────────────────────────────
+    DEFAULT_PAGE_SIZE: int = 20
+    MAX_PAGE_SIZE: int = 100
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v: Any) -> list[str]:
+        """Parse CORS origins from comma-separated string or list."""
+        if isinstance(v, str):
+            return [origin.strip() for origin in v.split(",") if origin.strip()]
+        return v
+
+    @field_validator("ALLOWED_IMAGE_TYPES", mode="before")
+    @classmethod
+    def parse_allowed_image_types(cls, v: Any) -> list[str]:
+        """Parse allowed image types from comma-separated string or list."""
+        if isinstance(v, str):
+            return [t.strip() for t in v.split(",") if t.strip()]
+        return v
+
+
+# Singleton settings instance
+settings = Settings()

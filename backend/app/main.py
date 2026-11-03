@@ -1,0 +1,70 @@
+"""
+FindNest API Main Application.
+
+Production-grade Lost & Found Recovery Network API service.
+"""
+
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.v1.router import api_router
+from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application startup and shutdown lifespan events."""
+    # Startup: Initialize DB pools, verify connections
+    yield
+    # Shutdown: Close DB connections, clean up resources
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    description="Intelligent Lost & Found Recovery Network API connecting individuals, security officers, and organizations across Telangana, Andhra Pradesh, and India.",
+    version=settings.APP_VERSION,
+    docs_url="/docs",
+    redoc_url="/redoc",
+    lifespan=lifespan,
+)
+
+# Exception handlers
+register_exception_handlers(app)
+
+# CORS Middleware
+origins = settings.CORS_ORIGINS if isinstance(settings.CORS_ORIGINS, list) else ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    """Add standard HTTP security hardening headers to all responses."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+# Include v1 Router
+app.include_router(api_router, prefix="/api/v1")
+
+
+@app.get("/", tags=["Root"])
+async def root():
+    """Root entrypoint providing service status."""
+    return {
+        "name": settings.APP_NAME,
+        "tagline": "Lost something? Find your way back.",
+        "version": settings.APP_VERSION,
+        "status": "online",
+        "docs": "/docs",
+    }

@@ -1,0 +1,100 @@
+"""
+FindNest Security Officer Endpoints.
+
+Handles officer dashboard telemetry, availability/duty management,
+and case assignment tracking.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+from fastapi import APIRouter, Depends, Query, status
+from pydantic import BaseModel
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.database import get_db
+from app.core.deps import require_role
+from app.models.claim import Claim, ClaimStatus
+from app.models.user import SecurityOfficerProfile, User, UserRole
+from app.schemas.admin import OfficerAssignmentResponse, OfficerDutyUpdate
+from app.schemas.claim import ClaimResponse
+from app.schemas.common import MessageResponse
+from app.services.officer_service import OfficerService
+
+router = APIRouter()
+
+
+class AssignCaseRequest(BaseModel):
+    officer_id: uuid.UUID
+    claim_id: uuid.UUID
+    notes: str | None = None
+
+
+@router.get("/dashboard")
+async def get_officer_dashboard(
+    current_officer: User = Depends(require_role(UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Retrieve security officer dashboard statistics and workload."""
+    return await OfficerService.get_dashboard_summary(db, current_officer)
+
+
+@router.post("/duty")
+async def update_duty_status(
+    payload: OfficerDutyUpdate,
+    current_officer: User = Depends(require_role(UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update officer availability status, jurisdiction district, and badge details."""
+    profile = await OfficerService.update_duty_status(db, current_officer, payload)
+    return {
+        "success": True,
+        "is_available": profile.is_available,
+        "badge_number": profile.badge_number,
+    }
+
+
+@router.post("/assign", response_model=OfficerAssignmentResponse, status_code=status.HTTP_201_CREATED)
+async def assign_case(
+    payload: AssignCaseRequest,
+    current_user: User = Depends(require_role(UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Assign or reassign a claim verification case to an officer."""
+    return await OfficerService.assign_case(
+        db, payload.officer_id, payload.claim_id, current_user, payload.notes
+    )
+
+
+@router.get("/cases", response_model=list[ClaimResponse])
+async def list_assigned_cases(
+    status_filter: str | None = Query(None),
+    current_officer: User = Depends(require_role(UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve claims assigned to the current officer or available for pickup."""
+    stmt = (
+        select(Claim)
+        .options(
+            selectinload(Claim.evidence),
+            selectinload(Claim.answers),
+            selectinload(Claim.lost_report),
+            selectinload(Claim.found_report),
+        )
+        .order_by(Claim.created_at.desc())
+    )
+    if current_officer.role == UserRole.SECURITY_OFFICER:
+        stmt = stmt.where(
+            or_(
+                Claim.assigned_officer_id == current_officer.id,
+                Claim.assigned_officer_id.is_(None)
+            )
+        )
+    if status_filter and status_filter != "all":
+        stmt = stmt.where(Claim.status == status_filter)
+
+    res = await db.execute(stmt)
+    return list(res.scalars().all())

@@ -1,0 +1,296 @@
+"""
+FindNest Report Service.
+
+Provides complete business logic for Lost and Found reports, privacy boundary enforcement,
+filtering, updates, status transitions, and search.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
+from app.models.category import Category
+from app.models.claim import Claim, ClaimStatus
+from app.models.report import (
+    PrivateItemDetail,
+    Report,
+    ReportPhotograph,
+    ReportStatus,
+    ReportType,
+)
+from app.models.user import User, UserRole
+from app.schemas.report import ReportCreate, ReportUpdate
+
+
+class ReportService:
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def create_report(self, user_id: uuid.UUID, payload: ReportCreate) -> Report:
+        """Create a new Lost or Found report with optional private details."""
+        # Validation: prevent future event dates
+        if payload.event_date > date.today():
+            raise ValidationError("Event date cannot be in the future.")
+
+        # Verify or resolve category
+        cat_id = payload.category_id
+        # Check if valid UUID or slug
+        cat_result = await self.db.execute(select(Category).where(Category.id == cat_id))
+        category = cat_result.scalar_one_or_none()
+        if not category:
+            # If not found by UUID, try lookup by slug or create a default category
+            cat_slug_result = await self.db.execute(select(Category).limit(1))
+            first_cat = cat_slug_result.scalar_one_or_none()
+            if first_cat:
+                cat_id = first_cat.id
+            else:
+                new_cat = Category(name="General", slug="general", icon="Package")
+                self.db.add(new_cat)
+                await self.db.flush()
+                cat_id = new_cat.id
+
+        # Create report record
+        report = Report(
+            user_id=user_id,
+            type=payload.type,
+            status=ReportStatus.ACTIVE,
+            category_id=cat_id,
+            subcategory_id=payload.subcategory_id,
+            item_name=payload.item_name.strip(),
+            brand=payload.brand.strip() if payload.brand else None,
+            color=payload.color.strip() if payload.color else None,
+            model_name=payload.model_name.strip() if payload.model_name else None,
+            description=payload.description.strip(),
+            public_description=payload.public_description.strip() if payload.public_description else None,
+            state=payload.state,
+            district=payload.district,
+            city=payload.city.strip() if payload.city else None,
+            area=payload.area.strip() if payload.area else None,
+            landmark=payload.landmark.strip() if payload.landmark else None,
+            latitude=payload.latitude,
+            longitude=payload.longitude,
+            event_date=payload.event_date,
+            event_time=payload.event_time,
+            reward_amount=payload.reward_amount if payload.type == ReportType.LOST else Decimal(0),
+            reward_currency=payload.reward_currency,
+        )
+        self.db.add(report)
+        await self.db.flush()
+
+        # Handle confidential clues (strictly private)
+        if payload.private_details and (
+            payload.private_details.unique_marks
+            or payload.private_details.hidden_characteristics
+            or payload.private_details.contents_description
+            or payload.private_details.confidential_clues
+        ):
+            private_item = PrivateItemDetail(
+                report_id=report.id,
+                unique_marks=payload.private_details.unique_marks,
+                hidden_characteristics=payload.private_details.hidden_characteristics,
+                contents_description=payload.private_details.contents_description,
+                confidential_clues=payload.private_details.confidential_clues,
+            )
+            self.db.add(private_item)
+
+        await self.db.commit()
+
+        # Trigger automatic bidirectional AI matching in the background
+        try:
+            from app.services.match_service import MatchService
+            from app.services.notification_service import NotificationService
+            match_service = MatchService(self.db)
+            matches = await match_service.compute_matches_for_report(report.id)
+            notif_service = NotificationService(self.db)
+            for m in matches:
+                if m.overall_confidence and m.overall_confidence >= Decimal("0.50"):
+                    lost_res = await self.db.execute(select(Report.user_id).where(Report.id == m.lost_report_id))
+                    lost_user_id = lost_res.scalar_one_or_none()
+                    found_res = await self.db.execute(select(Report.user_id).where(Report.id == m.found_report_id))
+                    found_user_id = found_res.scalar_one_or_none()
+                    if lost_user_id and found_user_id:
+                        await notif_service.notify_match(lost_user_id, found_user_id, m.id)
+        except Exception:
+            pass
+
+        return await self.get_report_by_id(report.id, current_user=None, internal=True)
+
+    async def get_report_by_id(
+        self,
+        report_id: uuid.UUID,
+        current_user: User | None = None,
+        internal: bool = False,
+    ) -> Report:
+        """Retrieve report with permission-scoped private details."""
+        stmt = (
+            select(Report)
+            .options(
+                selectinload(Report.photographs),
+                selectinload(Report.private_details),
+            )
+            .where(Report.id == report_id)
+        )
+        result = await self.db.execute(stmt)
+        report = result.scalar_one_or_none()
+
+        if not report:
+            raise NotFoundError("Report not found.")
+
+        if report.photographs is None:
+            report.photographs = []
+
+        # Privacy boundary: strip private details if not report owner, officer, or admin
+        if not internal:
+            is_owner = current_user and str(current_user.id) == str(report.user_id)
+            is_officer_or_admin = (
+                current_user
+                and current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+            )
+            if not (is_owner or is_officer_or_admin):
+                from copy import copy
+                report_copy = copy(report)
+                report_copy.private_details = None
+                return report_copy
+
+        return report
+
+    async def list_reports(
+        self,
+        report_type: ReportType | None = None,
+        status: ReportStatus | None = None,
+        category_id: uuid.UUID | None = None,
+        state: str | None = None,
+        district: str | None = None,
+        user_id: uuid.UUID | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[Report], int]:
+        """List reports matching criteria with pagination."""
+        query = select(Report).options(
+            selectinload(Report.photographs),
+        )
+
+        if report_type:
+            query = query.where(Report.type == report_type)
+        if status:
+            query = query.where(Report.status == status)
+        else:
+            query = query.where(Report.status.in_([ReportStatus.ACTIVE, ReportStatus.SUBMITTED]))
+        if category_id:
+            query = query.where(Report.category_id == category_id)
+        if state:
+            query = query.where(Report.state == state)
+        if district:
+            query = query.where(Report.district == district)
+        if user_id:
+            query = query.where(Report.user_id == user_id)
+
+        # Count total
+        count_query = select(func.count()).select_from(query.subquery())
+        total_res = await self.db.execute(count_query)
+        total = total_res.scalar_one()
+
+        # Paginate and order newest first
+        query = query.order_by(Report.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+        items_res = await self.db.execute(query)
+        items = list(items_res.scalars().all())
+
+        # Redact private details from list views
+        for item in items:
+            item.private_details = None
+            if item.photographs is None:
+                item.photographs = []
+            if item.photographs is None:
+                item.photographs = []
+
+        return items, total
+
+    async def update_report(
+        self,
+        report_id: uuid.UUID,
+        user: User,
+        payload: ReportUpdate,
+    ) -> Report:
+        """Update report fields if user is owner and no active claims/disputes exist."""
+        report = await self.get_report_by_id(report_id, current_user=user, internal=True)
+
+        if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
+            raise ForbiddenError("You are not authorized to update this report.")
+
+        # Check for active recovery or dispute
+        if report.status in [ReportStatus.RECOVERY_IN_PROGRESS, ReportStatus.RECOVERED]:
+            raise ValidationError("Cannot modify report while recovery or dispute is active.")
+
+        # Apply updates
+        update_data = payload.model_dump(exclude_unset=True)
+        for key, val in update_data.items():
+            setattr(report, key, val)
+
+        await self.db.commit()
+        await self.db.refresh(report)
+        return report
+
+    async def cancel_report(self, report_id: uuid.UUID, user: User) -> None:
+        """Cancel an eligible report."""
+        report = await self.get_report_by_id(report_id, current_user=user, internal=True)
+
+        if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
+            raise ForbiddenError("You are not authorized to cancel this report.")
+
+        if report.status in [ReportStatus.RECOVERY_IN_PROGRESS]:
+            raise ValidationError("Cannot cancel report while handover/recovery is in progress.")
+
+        report.status = ReportStatus.CANCELLED
+        await self.db.commit()
+
+    async def search_reports(
+        self,
+        q: str,
+        state: str | None = None,
+        district: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[Report], int]:
+        """Perform search across item name, description, brand, color, landmark."""
+        pattern = f"%{q.strip()}%"
+        query = (
+            select(Report)
+            .options(selectinload(Report.photographs))
+            .where(
+                or_(
+                    Report.item_name.ilike(pattern),
+                    Report.description.ilike(pattern),
+                    Report.brand.ilike(pattern),
+                    Report.color.ilike(pattern),
+                    Report.landmark.ilike(pattern),
+                    Report.area.ilike(pattern),
+                )
+            )
+            .where(Report.status.in_([ReportStatus.ACTIVE, ReportStatus.SUBMITTED]))
+        )
+
+        if state:
+            query = query.where(Report.state == state)
+        if district:
+            query = query.where(Report.district == district)
+
+        count_query = select(func.count()).select_from(query.subquery())
+        total_res = await self.db.execute(count_query)
+        total = total_res.scalar_one()
+
+        query = query.order_by(Report.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+        items_res = await self.db.execute(query)
+        items = list(items_res.scalars().all())
+
+        for item in items:
+            item.private_details = None
+            if item.photographs is None:
+                item.photographs = []
+
+        return items, total

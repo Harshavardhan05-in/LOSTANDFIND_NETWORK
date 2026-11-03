@@ -1,0 +1,207 @@
+import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
+import { FileQuestion, PackageCheck, Plus, MapPin, Calendar, ArrowRight, Eye, Edit3, Trash2, CheckCircle2 } from 'lucide-react';
+import { Button } from '@/components/ui/Button';
+import { Badge } from '@/components/ui/Badge';
+import { api } from '@/services/api';
+import toast from 'react-hot-toast';
+
+export const MyReportsPage: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<'all' | 'lost' | 'found'>('all');
+  const [reports, setReports] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const fetchUserReports = async () => {
+    setLoading(true);
+    try {
+      const res = await api.get('/reports/my?page_size=50');
+      const items = res.data.items || (Array.isArray(res.data) ? res.data : []);
+      setReports(items);
+    } catch (err: any) {
+      toast.error('Failed to load your reports.');
+      setReports([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchUserReports();
+  }, []);
+
+  const handleCancelReport = async (reportId: string, itemName: string) => {
+    if (!window.confirm(`Are you sure you want to cancel the listing for "${itemName}"?`)) return;
+
+    try {
+      await api.delete(`/reports/${reportId}`);
+      toast.success('Report cancelled successfully.');
+      await fetchUserReports();
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to cancel report.');
+    }
+  };
+
+  const filteredReports = reports.filter((r) => {
+    if (activeTab === 'all') return true;
+    return r.type === activeTab;
+  });
+
+  return (
+    <div className="space-y-8 text-left">
+      
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div>
+          <Badge variant="gold" className="text-xs uppercase tracking-wider font-semibold border border-[#E9C68A]/40 mb-1">
+            Custody & Active Listings
+          </Badge>
+          <h1 className="text-3xl sm:text-4xl font-serif font-black text-[#F4EAD8] tracking-tight">
+            My Incident Reports
+          </h1>
+          <p className="text-xs sm:text-sm text-[#DCC5A3]/80 mt-1">
+            Manage your registered lost and found items, review AI match notifications, and monitor recovery progress.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <Link to="/dashboard/report-lost">
+            <Button variant="danger" size="sm" className="font-bold flex items-center gap-1.5 shadow-md text-xs">
+              <FileQuestion className="w-4 h-4" />
+              <span>Report Lost</span>
+            </Button>
+          </Link>
+          <Link to="/dashboard/report-found">
+            <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 shadow-md text-xs">
+              <PackageCheck className="w-4 h-4" />
+              <span>Report Found</span>
+            </Button>
+          </Link>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex items-center gap-2 border-b border-[#A77A67]/30 pb-3">
+        {(['all', 'lost', 'found'] as const).map((tab) => (
+          <button
+            key={tab}
+            onClick={() => setActiveTab(tab)}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold uppercase tracking-wider transition-all ${
+              activeTab === tab
+                ? 'bg-[#E9C68A] text-[#24151D] shadow-md font-bold'
+                : 'bg-[#351C2B] text-[#DCC5A3]/80 hover:text-[#F4EAD8]'
+            }`}
+          >
+            {tab === 'all' ? 'All Active Reports' : `${tab.toUpperCase()} Reports`}
+          </button>
+        ))}
+      </div>
+
+      {/* Reports List */}
+      <div className="space-y-4">
+        {loading ? (
+          <div className="py-12 text-center text-[#DCC5A3]/70">
+            <div className="inline-block animate-spin rounded-full h-8 w-8 border-b-2 border-[#E9C68A]" />
+            <p className="mt-3 text-sm">Retrieving your incident reports from registry...</p>
+          </div>
+        ) : filteredReports.length === 0 ? (
+          <div className="rounded-3xl bg-[#351C2B] border-2 border-[#A77A67]/40 p-12 text-center space-y-4 shadow-2xl">
+            <FileQuestion className="w-12 h-12 text-[#E9C68A] mx-auto opacity-70" />
+            <h3 className="text-xl font-serif font-bold text-[#F4EAD8]">
+              {activeTab === 'all' ? 'No Incident Reports Yet' : `No ${activeTab.toUpperCase()} Reports Found`}
+            </h3>
+            <p className="text-xs text-[#DCC5A3]/80 max-w-md mx-auto">
+              You haven't submitted any {activeTab === 'all' ? 'lost or found' : activeTab} reports. Submit a report to initiate neural similarity scans across transit corridors.
+            </p>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <Link to="/dashboard/report-lost">
+                <Button variant="danger" size="sm" className="font-bold text-xs">
+                  Report Lost Belonging
+                </Button>
+              </Link>
+              <Link to="/dashboard/report-found">
+                <Button variant="primary" size="sm" className="font-bold text-xs">
+                  Report Found Belonging
+                </Button>
+              </Link>
+            </div>
+          </div>
+        ) : (
+          filteredReports.map((report, idx) => {
+            const surfaceClass = idx % 3 === 0 
+              ? 'bg-[#512638] border-[#A77A67]/50' 
+              : idx % 3 === 1 
+              ? 'bg-[#302333] border-[#9C5263]/60' 
+              : 'bg-[#29443B] border-[#E9C68A]/40';
+
+            return (
+              <div
+                key={report.id}
+                className={`rounded-3xl border-2 p-6 shadow-2xl transition-all ${surfaceClass}`}
+              >
+                <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3">
+                      <Badge variant={report.type === 'lost' ? 'danger' : 'forest'} className="text-[11px] font-semibold">
+                        {report.type ? report.type.toUpperCase() : 'REPORT'}
+                      </Badge>
+                      <Badge variant="gold" className="text-[10px] uppercase font-mono">
+                        {report.status ? report.status.replace('_', ' ').toUpperCase() : 'ACTIVE'}
+                      </Badge>
+                      <span className="text-xs text-[#DCC5A3]/60 font-mono">ID: {report.id.slice(0, 8)}...</span>
+                    </div>
+
+                    <h3 className="text-2xl font-serif font-bold text-[#F4EAD8]">
+                      {report.item_name || report.title}
+                    </h3>
+
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-[#DCC5A3]/80">
+                      <span className="flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-[#E9C68A]" />
+                        <span>{report.landmark || report.area || 'Transit Post'}, {report.district || 'Hyderabad'}</span>
+                      </span>
+                      <span>•</span>
+                      <span className="flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5 text-[#E9C68A]" />
+                        <span>{report.event_date ? new Date(report.event_date).toLocaleDateString() : 'Recent'}</span>
+                      </span>
+                      {Number(report.reward_amount) > 0 && (
+                        <>
+                          <span>•</span>
+                          <span className="font-mono text-[#E9C68A] font-bold">
+                            ₹{report.reward_amount} Bounty
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <Link to="/dashboard/matches">
+                      <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
+                        <span>Check AI Matches</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </Button>
+                    </Link>
+
+                    {report.status === 'active' && (
+                      <Button 
+                        variant="outline" 
+                        size="sm" 
+                        className="border-white/20 text-[#FF795E] hover:bg-white/10 text-xs"
+                        onClick={() => handleCancelReport(report.id, report.item_name || report.title)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 mr-1" />
+                        <span>Cancel</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+    </div>
+  );
+};
