@@ -126,7 +126,7 @@ export const CLAIM_STATUSES = {
   COMPLETED: { label: 'Completed', color: 'bg-[#512638] text-[#E9C68A] border border-[#E9C68A]/40 font-semibold' },
 } as const;
 
-export const API_BASE_URL = '/api/v1';
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
 export const ITEMS_PER_PAGE = 12;
 
