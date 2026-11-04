@@ -7,12 +7,13 @@ using pydantic-settings.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 # Project roots
@@ -110,7 +111,11 @@ class Settings(BaseSettings):
     RATE_LIMIT_PER_HOUR: int = 600
 
     # ── CORS ─────────────────────────────────────────────────────────────
-    CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173"]
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = [
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "https://findnest-kappa.vercel.app",
+    ]
     CORS_ALLOW_CREDENTIALS: bool = True
     CORS_ALLOW_METHODS: list[str] = ["*"]
     CORS_ALLOW_HEADERS: list[str] = ["*"]
@@ -132,9 +137,25 @@ class Settings(BaseSettings):
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, v: Any) -> list[str]:
-        """Parse CORS origins from comma-separated string or list."""
+        """Parse CORS origins from JSON array, comma-separated string, or list, stripping slashes and whitespace."""
+        def _clean(origin: Any) -> str:
+            s = str(origin).strip()
+            return s.rstrip("/") if s else ""
+
         if isinstance(v, str):
-            return [origin.strip() for origin in v.split(",") if origin.strip()]
+            v = v.strip()
+            if not v:
+                return []
+            if v.startswith("[") and v.endswith("]"):
+                try:
+                    parsed = json.loads(v)
+                    if isinstance(parsed, list):
+                        return [_clean(o) for o in parsed if _clean(o)]
+                except (json.JSONDecodeError, ValueError):
+                    pass
+            return [_clean(o) for o in v.split(",") if _clean(o)]
+        elif isinstance(v, (list, tuple, set)):
+            return [_clean(o) for o in v if _clean(o)]
         return v
 
     @field_validator("ALLOWED_IMAGE_TYPES", mode="before")

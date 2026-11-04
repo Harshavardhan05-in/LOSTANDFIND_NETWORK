@@ -33,17 +33,6 @@ app = FastAPI(
 # Exception handlers
 register_exception_handlers(app)
 
-# CORS Middleware
-origins = settings.CORS_ORIGINS if isinstance(settings.CORS_ORIGINS, list) else ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 @app.middleware("http")
 async def add_security_headers(request, call_next):
     """Add standard HTTP security hardening headers to all responses."""
@@ -53,6 +42,17 @@ async def add_security_headers(request, call_next):
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
+
+
+# CORS Middleware (registered after HTTP middleware so it executes outermost)
+origins = [origin for origin in settings.CORS_ORIGINS if origin] if isinstance(settings.CORS_ORIGINS, list) else []
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
+    allow_methods=settings.CORS_ALLOW_METHODS,
+    allow_headers=settings.CORS_ALLOW_HEADERS,
+)
 
 # Include v1 Router
 app.include_router(api_router, prefix="/api/v1")
