@@ -126,7 +126,38 @@ export const CLAIM_STATUSES = {
   COMPLETED: { label: 'Completed', color: 'bg-[#512638] text-[#E9C68A] border border-[#E9C68A]/40 font-semibold' },
 } as const;
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+/**
+ * Resolves and normalizes the backend API base URL.
+ * - In local dev (or when unset): defaults to '/api/v1' (routed via Vite dev reverse proxy).
+ * - In production: fixes path typos (e.g. /ap1 -> /api), strips trailing slashes,
+ *   and ensures '/api/v1' is present exactly once without duplication.
+ */
+export function resolveApiBaseUrl(rawUrl?: string): string {
+  const url = (rawUrl || '').trim();
+  if (!url) {
+    return '/api/v1';
+  }
+
+  // Strip trailing slashes
+  let clean = url.replace(/\/+$/, '');
+
+  // Fix typo: replace /ap1 or /ap1/v1 with /api or /api/v1
+  clean = clean.replace(/\/ap1(?=\/|$)/i, '/api');
+
+  // Collapse any duplicate /api/v1 occurrences at the end
+  clean = clean.replace(/(\/api\/v1)+$/i, '/api/v1');
+
+  // Ensure /api/v1 suffix
+  if (clean.endsWith('/api')) {
+    clean = `${clean}/v1`;
+  } else if (!clean.endsWith('/api/v1')) {
+    clean = `${clean}/api/v1`;
+  }
+
+  return clean;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 export const ITEMS_PER_PAGE = 12;
 

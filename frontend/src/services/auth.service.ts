@@ -4,6 +4,7 @@ import {
   ForgotPasswordPayload,
   LoginPayload,
   LoginResponse,
+  RefreshTokenPayload,
   RegisterPayload,
   ResetPasswordPayload,
   User,
@@ -14,6 +15,11 @@ import {
 export const authService = {
   login: async (payload: LoginPayload): Promise<LoginResponse> => {
     const response = await api.post<LoginResponse>('/auth/login', payload);
+    return response.data;
+  },
+
+  refreshToken: async (payload: RefreshTokenPayload): Promise<LoginResponse> => {
+    const response = await api.post<LoginResponse>('/auth/refresh', payload);
     return response.data;
   },
 
