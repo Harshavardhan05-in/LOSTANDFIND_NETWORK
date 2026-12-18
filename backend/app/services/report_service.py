@@ -7,13 +7,16 @@ filtering, updates, status transitions, and search.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
 from app.models.category import Category
 from app.models.claim import Claim, ClaimStatus
@@ -26,6 +29,8 @@ from app.models.report import (
 )
 from app.models.user import User, UserRole
 from app.schemas.report import ReportCreate, ReportUpdate
+
+logger = logging.getLogger(__name__)
 
 
 class ReportService:
@@ -153,10 +158,9 @@ class ReportService:
                 and current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
             )
             if not (is_owner or is_officer_or_admin):
-                from copy import copy
-                report_copy = copy(report)
-                report_copy.private_details = None
-                return report_copy
+                self.db.expunge(report)
+                report.private_details = None
+                return report
 
         return report
 
@@ -294,3 +298,164 @@ class ReportService:
                 item.photographs = []
 
         return items, total
+
+    async def add_photos_to_report(
+        self,
+        report_id: uuid.UUID,
+        user: User,
+        files: list[tuple[bytes, str]],
+    ) -> Report:
+        """Attach verified and sanitized photographs to an existing report."""
+        report = await self.get_report_by_id(report_id, current_user=user, internal=True)
+
+        if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
+            raise ForbiddenError("You are not authorized to upload images to this report.")
+
+        if report.status in [
+            ReportStatus.RECOVERED,
+            ReportStatus.RETURNED,
+            ReportStatus.CANCELLED,
+            ReportStatus.CLOSED,
+        ]:
+            raise ValidationError("Cannot upload images to a resolved, cancelled, or closed report.")
+
+        existing_photos = report.photographs or []
+        if len(existing_photos) + len(files) > settings.MAX_PHOTOS_PER_REPORT:
+            raise ValidationError(
+                f"Cannot exceed maximum of {settings.MAX_PHOTOS_PER_REPORT} photographs per report "
+                f"({len(existing_photos)} existing, {len(files)} attempted)."
+            )
+
+        from app.services.storage_service import StorageService
+        from app.services.visual_embedding_service import VisualEmbeddingService
+
+        new_photo_objs = []
+        sanitized_images = []
+        saved_paths: list[str] = []
+        try:
+            for i, (file_bytes, filename) in enumerate(files):
+                photo_id = uuid.uuid4()
+                saved_meta = await run_in_threadpool(
+                    StorageService.save_report_photo,
+                    file_bytes=file_bytes,
+                    original_filename=filename,
+                    report_id=report.id,
+                    photo_id=photo_id,
+                )
+                saved_paths.append(saved_meta["file_path"])
+                is_primary = len(existing_photos) == 0 and i == 0
+                order_idx = len(existing_photos) + i
+
+                photo_obj = ReportPhotograph(
+                    id=photo_id,
+                    report_id=report.id,
+                    file_path=saved_meta["file_path"],
+                    file_url=saved_meta["file_url"],
+                    thumbnail_url=saved_meta["thumbnail_url"],
+                    order=order_idx,
+                    is_primary=is_primary,
+                    content_type=saved_meta["content_type"],
+                    file_size=saved_meta["file_size"],
+                )
+                new_photo_objs.append(photo_obj)
+                sanitized_images.append(saved_meta.get("sanitized_image"))
+        except Exception:
+            await self.db.rollback()
+            for saved_path in saved_paths:
+                await run_in_threadpool(StorageService.delete_photo_files, saved_path)
+            raise
+
+        self.db.add_all(new_photo_objs)
+        if report.photographs is None:
+            report.photographs = []
+        report.photographs.extend(new_photo_objs)
+
+        await self.db.commit()
+
+        # Generate embeddings for newly added photos (using in-memory sanitized image)
+        for p, img in zip(new_photo_objs, sanitized_images):
+            try:
+                await VisualEmbeddingService.get_or_create_photo_embedding(self.db, p, image=img)
+            except Exception as exc:
+                logger.warning(
+                    "Visual embedding generation failed for photo %s on report %s: %s",
+                    p.id,
+                    report.id,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                await self.db.rollback()
+        try:
+            await self.db.commit()
+        except Exception as exc:
+            logger.warning(
+                "Failed to commit visual embeddings for report %s: %s",
+                report.id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            await self.db.rollback()
+
+        # Trigger AI multimodal matching update
+        try:
+            from app.services.match_service import MatchService
+            from app.services.notification_service import NotificationService
+
+            match_service = MatchService(self.db)
+            matches = await match_service.compute_matches_for_report(report_id)
+            notif_service = NotificationService(self.db)
+            for m in matches:
+                if m.overall_confidence and m.overall_confidence >= Decimal("0.50"):
+                    lost_res = await self.db.execute(
+                        select(Report.user_id).where(Report.id == m.lost_report_id)
+                    )
+                    lost_user_id = lost_res.scalar_one_or_none()
+                    found_res = await self.db.execute(
+                        select(Report.user_id).where(Report.id == m.found_report_id)
+                    )
+                    found_user_id = found_res.scalar_one_or_none()
+                    if lost_user_id and found_user_id:
+                        await notif_service.notify_match(lost_user_id, found_user_id, m.id)
+        except Exception as exc:
+            logger.warning(
+                "Post-upload matching failed for report %s: %s",
+                report_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            await self.db.rollback()
+
+        return await self.get_report_by_id(report_id, current_user=user, internal=True)
+
+    async def delete_photo_from_report(
+        self,
+        report_id: uuid.UUID,
+        photo_id: uuid.UUID,
+        user: User,
+    ) -> Report:
+        """Remove a photograph from a report."""
+        report = await self.get_report_by_id(report_id, current_user=user, internal=True)
+
+        if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
+            raise ForbiddenError("You are not authorized to modify photos on this report.")
+
+        stmt = select(ReportPhotograph).where(
+            ReportPhotograph.id == photo_id,
+            ReportPhotograph.report_id == report_id,
+        )
+        res = await self.db.execute(stmt)
+        photo = res.scalar_one_or_none()
+
+        if not photo:
+            raise NotFoundError("Photograph not found on this report.")
+
+        from app.services.storage_service import StorageService
+
+        await run_in_threadpool(StorageService.delete_photo_files, photo.file_path)
+
+        await self.db.delete(photo)
+        if report.photographs:
+            report.photographs = [p for p in report.photographs if p.id != photo_id]
+        await self.db.commit()
+
+        return report

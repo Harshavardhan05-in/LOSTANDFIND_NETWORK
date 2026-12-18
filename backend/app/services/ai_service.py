@@ -188,14 +188,15 @@ class AIService:
         lost_report: Any,
         found_report: Any,
         image_similarity: float | None = None,
+        image_evidence: list[str] | None = None,
     ) -> dict[str, Any]:
         """Compute comprehensive match confidence combining multimodal signals.
 
         Default formula weights:
-        - Image similarity: 40% (if images exist)
-        - Text similarity: 30%
-        - Location similarity: 15%
-        - Time similarity: 15%
+        - Image similarity: 45% (if images exist on both reports)
+        - Text similarity: 35%
+        - Location similarity: 12%
+        - Time similarity: 8%
         """
         evidence_records = []
 
@@ -262,13 +263,18 @@ class AIService:
                 + (loc_sim * w_loc)
                 + (time_sim * w_time)
             )
+            img_desc = (
+                image_evidence[0]
+                if image_evidence
+                else f"Visual embedding similarity: {round(img_sim_val * 100, 1)}%"
+            )
             evidence_records.append({
                 "type": "image_similarity",
                 "score": Decimal(str(round(img_sim_val, 4))),
-                "description": f"Visual embedding similarity: {round(img_sim_val * 100, 1)}%",
+                "description": img_desc,
             })
         else:
-            # Reweight proportionally without images (50% text, 25% location, 25% time)
+            # Reweight without images (50% text, 25% location, 25% time) for backward compatibility
             overall = (text_sim * 0.50) + (loc_sim * 0.25) + (time_sim * 0.25)
 
         overall = min(1.0, max(0.0, overall))

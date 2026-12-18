@@ -7,10 +7,12 @@ Production-grade Lost & Found Recovery Network API service.
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
+from app.services.storage_service import StorageService
 
 
 @asynccontextmanager
@@ -53,6 +55,11 @@ app.add_middleware(
     allow_methods=settings.CORS_ALLOW_METHODS,
     allow_headers=settings.CORS_ALLOW_HEADERS,
 )
+
+# Mount uploads static directory only when local storage backend is active
+if settings.STORAGE_BACKEND.lower() == "local":
+    upload_dir = StorageService.get_upload_base_dir()
+    app.mount("/uploads", StaticFiles(directory=str(upload_dir)), name="uploads")
 
 # Include v1 Router
 app.include_router(api_router, prefix="/api/v1")

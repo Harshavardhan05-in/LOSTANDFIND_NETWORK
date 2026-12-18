@@ -95,20 +95,29 @@ class NotificationService:
         return len(notifs)
 
     async def notify_match(self, lost_user_id: uuid.UUID, found_user_id: uuid.UUID, match_id: uuid.UUID) -> None:
-        """Send notifications to both parties on match discovery."""
-        await self.create_notification(
-            user_id=lost_user_id,
-            title="Potential Match Discovered!",
-            message="FindNest AI found a high-confidence match for your lost item.",
-            notification_type=NotificationType.MATCH_FOUND,
-            reference_type="match",
-            reference_id=match_id,
+        """Send notifications to both parties on match discovery, preventing duplicates."""
+        existing_stmt = select(Notification.user_id).where(
+            Notification.reference_type == "match",
+            Notification.reference_id == match_id,
         )
-        await self.create_notification(
-            user_id=found_user_id,
-            title="Potential Owner Found!",
-            message="An owner whose lost item closely matches your found report has been identified.",
-            notification_type=NotificationType.MATCH_FOUND,
-            reference_type="match",
-            reference_id=match_id,
-        )
+        existing_res = await self.db.execute(existing_stmt)
+        notified_users = set(existing_res.scalars().all())
+
+        if lost_user_id not in notified_users:
+            await self.create_notification(
+                user_id=lost_user_id,
+                title="Potential Match Discovered!",
+                message="FindNest AI found a high-confidence match for your lost item.",
+                notification_type=NotificationType.MATCH_FOUND,
+                reference_type="match",
+                reference_id=match_id,
+            )
+        if found_user_id not in notified_users:
+            await self.create_notification(
+                user_id=found_user_id,
+                title="Potential Owner Found!",
+                message="An owner whose lost item closely matches your found report has been identified.",
+                notification_type=NotificationType.MATCH_FOUND,
+                reference_type="match",
+                reference_id=match_id,
+            )

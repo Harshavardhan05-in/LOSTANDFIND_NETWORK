@@ -136,6 +136,36 @@ class RateLimitError(FindNestError):
         )
 
 
+class StorageError(FindNestError):
+    """Raised when an image storage or remote asset operation fails."""
+
+    def __init__(
+        self,
+        message: str = "Image storage operation failed.",
+        details: Any = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            details=details,
+        )
+
+
+class ConfigurationError(FindNestError):
+    """Raised when an essential service configuration is invalid or missing."""
+
+    def __init__(
+        self,
+        message: str = "Invalid service configuration.",
+        details: Any = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            details=details,
+        )
+
+
 # ── Exception Handlers ──────────────────────────────────────────────────
 
 

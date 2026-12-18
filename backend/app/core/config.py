@@ -12,8 +12,12 @@ import os
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import field_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator
+try:
+    from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+except ImportError:
+    from pydantic_settings import BaseSettings, SettingsConfigDict
+    NoDecode = Any
 
 
 # Project roots
@@ -83,9 +87,12 @@ class Settings(BaseSettings):
     SMTP_SSL: bool = False
 
     # ── Storage ──────────────────────────────────────────────────────────
-    STORAGE_BACKEND: str = "local"  # local | s3
+    STORAGE_BACKEND: str = "local"  # local | s3 | cloudinary
     UPLOAD_DIR: str = "uploads"
-    MAX_FILE_SIZE_MB: int = 10
+    MAX_FILE_SIZE_MB: int = Field(
+        default=5,
+        validation_alias=AliasChoices("MAX_FILE_SIZE_MB", "MAX_UPLOAD_SIZE_MB"),
+    )
     ALLOWED_IMAGE_TYPES: list[str] = [
         "image/jpeg",
         "image/png",
@@ -93,17 +100,22 @@ class Settings(BaseSettings):
     ]
     MAX_PHOTOS_PER_REPORT: int = 5
 
+    # ── Cloudinary (optional) ────────────────────────────────────────────
+    CLOUDINARY_CLOUD_NAME: str = ""
+    CLOUDINARY_API_KEY: str = ""
+    CLOUDINARY_API_SECRET: str = ""
+
     # ── Razorpay ─────────────────────────────────────────────────────────
     RAZORPAY_KEY_ID: str = ""
     RAZORPAY_KEY_SECRET: str = ""
     RAZORPAY_WEBHOOK_SECRET: str = ""
 
     # ── AI / Matching Weights ────────────────────────────────────────────
-    AI_IMAGE_WEIGHT: float = 0.4
-    AI_TEXT_WEIGHT: float = 0.3
-    AI_LOCATION_WEIGHT: float = 0.2
-    AI_TIME_WEIGHT: float = 0.1
-    AI_MIN_CONFIDENCE: float = 0.6
+    AI_IMAGE_WEIGHT: float = 0.45
+    AI_TEXT_WEIGHT: float = 0.35
+    AI_LOCATION_WEIGHT: float = 0.12
+    AI_TIME_WEIGHT: float = 0.08
+    AI_MIN_CONFIDENCE: float = 0.40
     AI_MODEL_VERSION: str = "v1.0"
 
     # ── Rate Limiting ────────────────────────────────────────────────────

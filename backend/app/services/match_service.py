@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 import uuid
 from decimal import Decimal
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +20,7 @@ from app.models.match import AIMatch, MatchEvidence, MatchStatus
 from app.models.report import Report, ReportStatus, ReportType
 from app.models.user import User, UserRole
 from app.services.ai_service import AIService
+from app.services.visual_embedding_service import VisualEmbeddingService
 
 
 class MatchService:
@@ -79,10 +80,19 @@ class MatchService:
             if lost_rep.user_id == found_rep.user_id:
                 continue
 
+            # Compute visual embedding similarity across photo pairs if photos exist
+            img_sim, img_evidence = await VisualEmbeddingService.compute_reports_visual_similarity(
+                self.db,
+                lost_rep.photographs or [],
+                found_rep.photographs or [],
+            )
+
             # Compute multimodal similarity
             match_data = AIService.compute_combined_match(
                 lost_report=lost_rep,
                 found_report=found_rep,
+                image_similarity=img_sim,
+                image_evidence=img_evidence,
             )
 
             confidence = match_data["overall_confidence"]
@@ -107,6 +117,11 @@ class MatchService:
                     match_record.time_similarity = match_data["time_similarity"]
                     match_record.processing_time_ms = elapsed_ms
                     match_record.model_version = match_data["model_version"]
+
+                    # Remove old evidence entries to prevent duplicates
+                    await self.db.execute(
+                        delete(MatchEvidence).where(MatchEvidence.match_id == match_record.id)
+                    )
                 else:
                     # Create new match record
                     match_record = AIMatch(

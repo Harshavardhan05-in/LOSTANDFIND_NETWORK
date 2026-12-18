@@ -3,17 +3,25 @@ FindNest Lost & Found Report Endpoints.
 """
 
 import math
+from pathlib import Path
 import uuid
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user, get_optional_user
-from app.models.report import ReportStatus, ReportType
-from app.models.user import User
+from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
+from app.models.report import ReportPhotograph, ReportStatus, ReportType
+from app.models.user import User, UserRole
 from app.schemas.common import MessageResponse, PaginatedResponse
 from app.schemas.report import ReportCreate, ReportResponse, ReportUpdate
 from app.services.report_service import ReportService
+from app.services.storage_service import StorageService
 
 router = APIRouter()
 
@@ -128,3 +136,163 @@ async def cancel_report(
     service = ReportService(db)
     await service.cancel_report(report_id, current_user)
     return {"message": "Report cancelled successfully", "success": True}
+
+
+@router.post(
+    "/{report_id}/photos",
+    response_model=ReportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_report_photos(
+    report_id: uuid.UUID,
+    files: list[UploadFile] = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload reference photographs for AI visual feature extraction."""
+    if not files:
+        raise ValidationError("At least one image file is required.")
+
+    max_photos = settings.MAX_PHOTOS_PER_REPORT
+    if len(files) > max_photos:
+        raise ValidationError(f"Cannot upload more than {max_photos} photos at once.")
+
+    uploaded_data = []
+    for f in files:
+        content = await f.read()
+        uploaded_data.append((content, f.filename or "image.jpg"))
+
+    service = ReportService(db)
+    return await service.add_photos_to_report(report_id, current_user, uploaded_data)
+
+
+@router.delete("/{report_id}/photos/{photo_id}", response_model=ReportResponse)
+async def delete_report_photo(
+    report_id: uuid.UUID,
+    photo_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a photograph from a report."""
+    service = ReportService(db)
+    return await service.delete_photo_from_report(report_id, photo_id, current_user)
+
+
+@router.get("/photos/{photo_id}/file")
+async def get_photo_file(
+    photo_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    """Serve a report photograph file securely with permission and status enforcement."""
+    stmt = (
+        select(ReportPhotograph)
+        .options(selectinload(ReportPhotograph.report))
+        .where(ReportPhotograph.id == photo_id)
+    )
+    res = await db.execute(stmt)
+    photo = res.scalar_one_or_none()
+
+    if not photo:
+        raise NotFoundError("Photo not found.")
+
+    report = photo.report
+    if report:
+        # Enforce status and privacy protection:
+        if report.status in [ReportStatus.CANCELLED, ReportStatus.CLOSED]:
+            is_owner = current_user and str(current_user.id) == str(report.user_id)
+            is_privileged = (
+                current_user
+                and current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+            )
+            if not (is_owner or is_privileged):
+                raise ForbiddenError(
+                    "You do not have permission to view photographs from this cancelled or closed report."
+                )
+
+    if photo.file_url.startswith("http://") or photo.file_url.startswith("https://"):
+        return RedirectResponse(photo.file_url)
+
+    def _resolve_local_photo() -> Path:
+        upload_base = StorageService.get_upload_base_dir().resolve()
+        full_path = (upload_base / photo.file_path).resolve()
+
+        # Block path traversal attacks
+        if not str(full_path).startswith(str(upload_base)):
+            raise ForbiddenError("Invalid file path.")
+
+        if not full_path.exists() or not full_path.is_file():
+            raise NotFoundError("Photo file not found on disk.")
+
+        return full_path
+
+    full_path = await run_in_threadpool(_resolve_local_photo)
+
+    return FileResponse(
+        path=full_path,
+        media_type=photo.content_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@router.get("/photos/{photo_id}/thumbnail")
+async def get_photo_thumbnail(
+    photo_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    """Serve a report photograph thumbnail securely with permission and status enforcement."""
+    stmt = (
+        select(ReportPhotograph)
+        .options(selectinload(ReportPhotograph.report))
+        .where(ReportPhotograph.id == photo_id)
+    )
+    res = await db.execute(stmt)
+    photo = res.scalar_one_or_none()
+
+    if not photo:
+        raise NotFoundError("Photo not found.")
+
+    report = photo.report
+    if report:
+        # Enforce status and privacy protection:
+        if report.status in [ReportStatus.CANCELLED, ReportStatus.CLOSED]:
+            is_owner = current_user and str(current_user.id) == str(report.user_id)
+            is_privileged = (
+                current_user
+                and current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+            )
+            if not (is_owner or is_privileged):
+                raise ForbiddenError(
+                    "You do not have permission to view photographs from this cancelled or closed report."
+                )
+
+    if photo.thumbnail_url and (
+        photo.thumbnail_url.startswith("http://")
+        or photo.thumbnail_url.startswith("https://")
+    ):
+        return RedirectResponse(photo.thumbnail_url)
+
+    def _resolve_local_thumbnail() -> Path:
+        upload_base = StorageService.get_upload_base_dir().resolve()
+        file_p = (upload_base / photo.file_path).resolve()
+
+        # Block path traversal attacks
+        if not str(file_p).startswith(str(upload_base)):
+            raise ForbiddenError("Invalid file path.")
+
+        thumb_p = file_p.parent / f"thumb_{file_p.name}"
+        if thumb_p.exists() and thumb_p.is_file():
+            return thumb_p
+
+        if file_p.exists() and file_p.is_file():
+            return file_p
+
+        raise NotFoundError("Thumbnail not found on disk.")
+
+    target_path = await run_in_threadpool(_resolve_local_thumbnail)
+    return FileResponse(
+        path=target_path,
+        media_type=photo.content_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
