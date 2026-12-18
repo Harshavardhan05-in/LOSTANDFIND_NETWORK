@@ -11,7 +11,8 @@ import uuid
 from collections.abc import AsyncGenerator, Callable
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,10 +20,25 @@ from app.core.database import async_session_factory, get_db
 from app.core.security import verify_access_token
 from app.models.user import AccountStatus, User, UserRole
 
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _extract_bearer_token(
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    """Return the raw Bearer token if valid Bearer credentials were provided."""
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials
+    ):
+        return None
+    return credentials.credentials
+
 
 async def get_current_user(
     db: Annotated[AsyncSession, Depends(get_db)],
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
 ) -> User:
     """Extract and validate JWT from Authorization header, returning the user.
 
@@ -37,14 +53,10 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    if not authorization:
+    token = _extract_bearer_token(credentials)
+    if not token:
         raise credentials_exception
 
-    parts = authorization.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise credentials_exception
-
-    token = parts[1]
     payload = verify_access_token(token)
     if payload is None:
         raise credentials_exception
@@ -102,20 +114,16 @@ async def get_current_active_user(
 
 async def get_optional_user(
     db: Annotated[AsyncSession, Depends(get_db)],
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
 ) -> User | None:
     """Return the current user if a valid token is provided, else None.
 
     Useful for endpoints that support both authenticated and anonymous access.
     """
-    if not authorization:
+    token = _extract_bearer_token(credentials)
+    if not token:
         return None
 
-    parts = authorization.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer":
-        return None
-
-    token = parts[1]
     payload = verify_access_token(token)
     if payload is None:
         return None

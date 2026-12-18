@@ -121,3 +121,81 @@ async def test_bcrypt_72_byte_limit_validation(client):
     )
     assert res_login_long.status_code == 422
     assert "72 bytes" in res_login_long.text
+
+
+@pytest.mark.asyncio
+async def test_openapi_http_bearer_security_scheme_and_swagger_support(client):
+    """Verify OpenAPI exposes HTTPBearer securitySchemes and marks protected routes."""
+    res = await client.get("/openapi.json")
+    assert res.status_code == 200
+    spec = res.json()
+
+    security_schemes = spec.get("components", {}).get("securitySchemes", {})
+    assert "HTTPBearer" in security_schemes
+    assert security_schemes["HTTPBearer"]["type"] == "http"
+    assert security_schemes["HTTPBearer"]["scheme"] == "bearer"
+
+    # Protected photo upload and deletion endpoints
+    photo_post = spec["paths"]["/api/v1/reports/{report_id}/photos"]["post"]
+    assert {"HTTPBearer": []} in photo_post.get("security", [])
+    param_names = [p["name"].lower() for p in photo_post.get("parameters", [])]
+    assert "authorization" not in param_names
+
+    photo_delete = spec["paths"]["/api/v1/reports/{report_id}/photos/{photo_id}"]["delete"]
+    assert {"HTTPBearer": []} in photo_delete.get("security", [])
+
+    # Representative protected endpoints across routers
+    protected_ops = [
+        ("get", "/api/v1/users/me"),
+        ("post", "/api/v1/reports/"),
+        ("get", "/api/v1/matches/my"),
+        ("get", "/api/v1/admin/stats"),
+        ("get", "/api/v1/officer/cases"),
+        ("post", "/api/v1/auth/logout"),
+        ("post", "/api/v1/claims/"),
+    ]
+    for method, path in protected_ops:
+        op = spec["paths"][path][method]
+        assert {"HTTPBearer": []} in op.get("security", []), f"Missing HTTPBearer on {method.upper()} {path}"
+
+
+@pytest.mark.asyncio
+async def test_auth_missing_invalid_and_optional_bearer_behavior(client):
+    """Verify missing/invalid credentials return 401 and optional auth works anonymously."""
+    import uuid
+
+    fake_report_id = uuid.uuid4()
+
+    # 1. Missing credentials -> 401 with exact detail and WWW-Authenticate header
+    res_no_auth_me = await client.get("/api/v1/users/me")
+    assert res_no_auth_me.status_code == 401
+    assert res_no_auth_me.json()["detail"] == "Could not validate credentials."
+    assert res_no_auth_me.headers.get("www-authenticate") == "Bearer"
+
+    res_no_auth_photos = await client.post(
+        f"/api/v1/reports/{fake_report_id}/photos",
+        files=[("files", ("test.jpg", b"abc", "image/jpeg"))],
+    )
+    assert res_no_auth_photos.status_code == 401
+    assert res_no_auth_photos.json()["detail"] == "Could not validate credentials."
+
+    # 2. Invalid Bearer token -> 401
+    res_bad_bearer = await client.get(
+        "/api/v1/users/me",
+        headers={"Authorization": "Bearer invalid.jwt.token"},
+    )
+    assert res_bad_bearer.status_code == 401
+    assert res_bad_bearer.json()["detail"] == "Could not validate credentials."
+
+    # 3. Non-Bearer scheme -> 401
+    res_basic_scheme = await client.get(
+        "/api/v1/users/me",
+        headers={"Authorization": "Basic dXNlcjpwYXNz"},
+    )
+    assert res_basic_scheme.status_code == 401
+    assert res_basic_scheme.json()["detail"] == "Could not validate credentials."
+
+    # 4. Optional authentication endpoint works without credentials
+    res_opt = await client.get("/api/v1/search/text", params={"q": "laptop"})
+    assert res_opt.status_code == 200
+    assert "items" in res_opt.json()
