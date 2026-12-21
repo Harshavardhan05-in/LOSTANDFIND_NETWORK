@@ -116,7 +116,17 @@ class Settings(BaseSettings):
     AI_LOCATION_WEIGHT: float = 0.12
     AI_TIME_WEIGHT: float = 0.08
     AI_MIN_CONFIDENCE: float = 0.40
-    AI_MODEL_VERSION: str = "v1.0"
+    AI_MODEL_VERSION: str = "v2.0-mobileclip-s0"
+
+    # ── Visual Embedding (MobileCLIP-S0 ONNX CPU) ────────────────────────
+    VISUAL_MODEL_NAME: str = "mobileclip-s0-vision-int8-linear"
+    VISUAL_MODEL_PATH: str = "models/mobileclip_s0_vision_int8_linear.onnx"
+    VISUAL_PREPROCESS_CONFIG_PATH: str = "models/preprocessing_config.json"
+    VISUAL_EMBEDDING_DIM: int = 512
+    VISUAL_SIMILARITY_FLOOR: float = 0.18
+    VISUAL_SIMILARITY_CEILING: float = 0.85
+    VISUAL_SEARCH_MIN_SIMILARITY: float = 0.25
+    VISUAL_LAZY_MIGRATION_LIMIT_PER_REQUEST: int = 5
 
     # ── Rate Limiting ────────────────────────────────────────────────────
     RATE_LIMIT_PER_MINUTE: int = 60

@@ -12,7 +12,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
 from app.models.category import Category
 from app.models.claim import Claim, ClaimStatus
+from app.models.match import AIMatch, MatchStatus
 from app.models.report import (
     PrivateItemDetail,
     Report,
@@ -107,24 +108,44 @@ class ReportService:
         await self.db.commit()
 
         # Trigger automatic bidirectional AI matching in the background
+        await self._trigger_matching_and_notifications(report.id, context="Post-creation matching")
+
+        return await self.get_report_by_id(report.id, current_user=None, internal=True)
+
+    async def _trigger_matching_and_notifications(
+        self,
+        report_id: uuid.UUID,
+        context: str = "Matching",
+    ) -> None:
+        """Recompute bidirectional AI matches for a report and send deduplicated notifications."""
         try:
             from app.services.match_service import MatchService
             from app.services.notification_service import NotificationService
+
             match_service = MatchService(self.db)
-            matches = await match_service.compute_matches_for_report(report.id)
+            matches = await match_service.compute_matches_for_report(report_id)
             notif_service = NotificationService(self.db)
             for m in matches:
                 if m.overall_confidence and m.overall_confidence >= Decimal("0.50"):
-                    lost_res = await self.db.execute(select(Report.user_id).where(Report.id == m.lost_report_id))
+                    lost_res = await self.db.execute(
+                        select(Report.user_id).where(Report.id == m.lost_report_id)
+                    )
                     lost_user_id = lost_res.scalar_one_or_none()
-                    found_res = await self.db.execute(select(Report.user_id).where(Report.id == m.found_report_id))
+                    found_res = await self.db.execute(
+                        select(Report.user_id).where(Report.id == m.found_report_id)
+                    )
                     found_user_id = found_res.scalar_one_or_none()
                     if lost_user_id and found_user_id:
                         await notif_service.notify_match(lost_user_id, found_user_id, m.id)
-        except Exception:
-            pass
-
-        return await self.get_report_by_id(report.id, current_user=None, internal=True)
+        except Exception as exc:
+            logger.warning(
+                "%s failed for report %s: %s",
+                context,
+                report_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            await self.db.rollback()
 
     async def get_report_by_id(
         self,
@@ -171,6 +192,7 @@ class ReportService:
         category_id: uuid.UUID | None = None,
         state: str | None = None,
         district: str | None = None,
+        search: str | None = None,
         user_id: uuid.UUID | None = None,
         page: int = 1,
         page_size: int = 20,
@@ -192,6 +214,18 @@ class ReportService:
             query = query.where(Report.state == state)
         if district:
             query = query.where(Report.district == district)
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            query = query.where(
+                or_(
+                    Report.item_name.ilike(pattern),
+                    Report.description.ilike(pattern),
+                    Report.brand.ilike(pattern),
+                    Report.color.ilike(pattern),
+                    Report.landmark.ilike(pattern),
+                    Report.area.ilike(pattern),
+                )
+            )
         if user_id:
             query = query.where(Report.user_id == user_id)
 
@@ -205,11 +239,10 @@ class ReportService:
         items_res = await self.db.execute(query)
         items = list(items_res.scalars().all())
 
-        # Redact private details from list views
+        # Redact private details from detached list views
         for item in items:
+            self.db.expunge(item)
             item.private_details = None
-            if item.photographs is None:
-                item.photographs = []
             if item.photographs is None:
                 item.photographs = []
 
@@ -238,10 +271,11 @@ class ReportService:
 
         await self.db.commit()
         await self.db.refresh(report)
-        return report
+        await self._trigger_matching_and_notifications(report.id, context="Post-update matching")
+        return await self.get_report_by_id(report.id, current_user=user, internal=True)
 
     async def cancel_report(self, report_id: uuid.UUID, user: User) -> None:
-        """Cancel an eligible report."""
+        """Cancel an eligible report and clear pending match candidates."""
         report = await self.get_report_by_id(report_id, current_user=user, internal=True)
 
         if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
@@ -251,6 +285,9 @@ class ReportService:
             raise ValidationError("Cannot cancel report while handover/recovery is in progress.")
 
         report.status = ReportStatus.CANCELLED
+        from app.services.match_service import MatchService
+
+        await MatchService.expire_matches_for_reports(self.db, [report_id])
         await self.db.commit()
 
     async def search_reports(
@@ -293,6 +330,7 @@ class ReportService:
         items = list(items_res.scalars().all())
 
         for item in items:
+            self.db.expunge(item)
             item.private_details = None
             if item.photographs is None:
                 item.photographs = []
@@ -372,7 +410,7 @@ class ReportService:
 
         await self.db.commit()
 
-        # Generate embeddings for newly added photos (using in-memory sanitized image)
+        # Generate embeddings for newly added photos (savepoint isolates per-photo failures)
         for p, img in zip(new_photo_objs, sanitized_images):
             try:
                 await VisualEmbeddingService.get_or_create_photo_embedding(self.db, p, image=img)
@@ -384,7 +422,6 @@ class ReportService:
                     type(exc).__name__,
                     exc_info=True,
                 )
-                await self.db.rollback()
         try:
             await self.db.commit()
         except Exception as exc:
@@ -397,33 +434,7 @@ class ReportService:
             await self.db.rollback()
 
         # Trigger AI multimodal matching update
-        try:
-            from app.services.match_service import MatchService
-            from app.services.notification_service import NotificationService
-
-            match_service = MatchService(self.db)
-            matches = await match_service.compute_matches_for_report(report_id)
-            notif_service = NotificationService(self.db)
-            for m in matches:
-                if m.overall_confidence and m.overall_confidence >= Decimal("0.50"):
-                    lost_res = await self.db.execute(
-                        select(Report.user_id).where(Report.id == m.lost_report_id)
-                    )
-                    lost_user_id = lost_res.scalar_one_or_none()
-                    found_res = await self.db.execute(
-                        select(Report.user_id).where(Report.id == m.found_report_id)
-                    )
-                    found_user_id = found_res.scalar_one_or_none()
-                    if lost_user_id and found_user_id:
-                        await notif_service.notify_match(lost_user_id, found_user_id, m.id)
-        except Exception as exc:
-            logger.warning(
-                "Post-upload matching failed for report %s: %s",
-                report_id,
-                type(exc).__name__,
-                exc_info=True,
-            )
-            await self.db.rollback()
+        await self._trigger_matching_and_notifications(report_id, context="Post-upload matching")
 
         return await self.get_report_by_id(report_id, current_user=user, internal=True)
 
@@ -433,11 +444,22 @@ class ReportService:
         photo_id: uuid.UUID,
         user: User,
     ) -> Report:
-        """Remove a photograph from a report."""
+        """Remove a photograph, promote a new primary photo if needed, and recompute matches."""
         report = await self.get_report_by_id(report_id, current_user=user, internal=True)
 
         if report.user_id != user.id and user.role != UserRole.SUPER_ADMIN:
             raise ForbiddenError("You are not authorized to modify photos on this report.")
+
+        if report.status in [
+            ReportStatus.RECOVERY_IN_PROGRESS,
+            ReportStatus.RECOVERED,
+            ReportStatus.RETURNED,
+            ReportStatus.CANCELLED,
+            ReportStatus.CLOSED,
+        ]:
+            raise ValidationError(
+                "Cannot delete images from a report that is in recovery, resolved, cancelled, or closed."
+            )
 
         stmt = select(ReportPhotograph).where(
             ReportPhotograph.id == photo_id,
@@ -449,13 +471,35 @@ class ReportService:
         if not photo:
             raise NotFoundError("Photograph not found on this report.")
 
-        from app.services.storage_service import StorageService
-
-        await run_in_threadpool(StorageService.delete_photo_files, photo.file_path)
+        was_primary = bool(photo.is_primary)
+        deleted_file_path = photo.file_path
 
         await self.db.delete(photo)
-        if report.photographs:
-            report.photographs = [p for p in report.photographs if p.id != photo_id]
+        remaining = sorted(
+            [p for p in (report.photographs or []) if p.id != photo_id],
+            key=lambda p: (p.order, str(p.id)),
+        )
+        for idx, rem in enumerate(remaining):
+            rem.order = idx
+            if was_primary:
+                rem.is_primary = idx == 0
+        report.photographs = remaining
         await self.db.commit()
 
-        return report
+        from app.services.storage_service import StorageService
+
+        try:
+            await run_in_threadpool(StorageService.delete_photo_files, deleted_file_path)
+        except Exception as exc:
+            logger.warning(
+                "Storage cleanup failed after DB photo deletion (%s on report %s): %s",
+                photo_id,
+                report_id,
+                exc,
+                exc_info=True,
+            )
+
+        await self._trigger_matching_and_notifications(
+            report_id, context="Post-photo-deletion matching"
+        )
+        return await self.get_report_by_id(report_id, current_user=user, internal=True)

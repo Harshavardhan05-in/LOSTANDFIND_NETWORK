@@ -10,9 +10,9 @@ from __future__ import annotations
 import time
 import uuid
 from decimal import Decimal
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.core.config import settings
 from app.core.exceptions import ForbiddenError, NotFoundError
@@ -66,6 +66,7 @@ class MatchService:
 
         created_or_updated_matches = []
         min_threshold = Decimal(str(settings.AI_MIN_CONFIDENCE))
+        compute_budget = [settings.VISUAL_LAZY_MIGRATION_LIMIT_PER_REQUEST]
 
         for cand in candidates:
             # Assign lost and found roles correctly
@@ -85,6 +86,7 @@ class MatchService:
                 self.db,
                 lost_rep.photographs or [],
                 found_rep.photographs or [],
+                compute_budget=compute_budget,
             )
 
             # Compute multimodal similarity
@@ -96,17 +98,16 @@ class MatchService:
             )
 
             confidence = match_data["overall_confidence"]
-            # Record match if above minimal candidate threshold (e.g., 0.40 to retain evidence)
-            if confidence >= Decimal("0.40"):
-                elapsed_ms = int((time.time() - start_time) * 1000)
 
-                # Check if match record already exists (idempotency & duplicate prevention)
-                existing_stmt = select(AIMatch).where(
-                    AIMatch.lost_report_id == lost_rep.id,
-                    AIMatch.found_report_id == found_rep.id,
-                )
-                existing_res = await self.db.execute(existing_stmt)
-                match_record = existing_res.scalar_one_or_none()
+            existing_stmt = select(AIMatch).where(
+                AIMatch.lost_report_id == lost_rep.id,
+                AIMatch.found_report_id == found_rep.id,
+            )
+            existing_res = await self.db.execute(existing_stmt)
+            match_record = existing_res.scalar_one_or_none()
+
+            if confidence >= min_threshold:
+                elapsed_ms = int((time.time() - start_time) * 1000)
 
                 if match_record:
                     # Update existing match
@@ -150,6 +151,9 @@ class MatchService:
                     self.db.add(evidence_entry)
 
                 created_or_updated_matches.append(match_record)
+            elif match_record and match_record.status == MatchStatus.PENDING:
+                # Remove stale pending match whose recomputed score dropped below threshold
+                await self.db.delete(match_record)
 
         await self.db.commit()
         return created_or_updated_matches
@@ -162,36 +166,46 @@ class MatchService:
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[AIMatch], int]:
-        """List relevant matches for user reports."""
+        """List relevant matches for active/eligible reports."""
+        lost_alias = aliased(Report)
+        found_alias = aliased(Report)
+        eligible_statuses = [
+            ReportStatus.ACTIVE,
+            ReportStatus.SUBMITTED,
+            ReportStatus.RECOVERY_IN_PROGRESS,
+        ]
+
         query = (
             select(AIMatch)
-            .join(Report, or_(AIMatch.lost_report_id == Report.id, AIMatch.found_report_id == Report.id))
+            .join(lost_alias, AIMatch.lost_report_id == lost_alias.id)
+            .join(found_alias, AIMatch.found_report_id == found_alias.id)
             .options(
                 selectinload(AIMatch.evidence),
                 selectinload(AIMatch.lost_report),
                 selectinload(AIMatch.found_report),
             )
             .where(AIMatch.overall_confidence >= Decimal(str(min_confidence)))
-            .where(AIMatch.status != MatchStatus.DISMISSED)
+            .where(AIMatch.status.notin_([MatchStatus.DISMISSED, MatchStatus.EXPIRED]))
+            .where(lost_alias.status.in_(eligible_statuses))
+            .where(found_alias.status.in_(eligible_statuses))
         )
 
         if report_id:
             query = query.where(
                 or_(AIMatch.lost_report_id == report_id, AIMatch.found_report_id == report_id)
             )
-        else:
-            # Filter to reports belonging to this user (Super Admin can view system-wide matches)
-            if user.role != UserRole.SUPER_ADMIN:
-                query = query.where(Report.user_id == user.id)
+        elif user.role != UserRole.SUPER_ADMIN:
+            query = query.where(
+                or_(lost_alias.user_id == user.id, found_alias.user_id == user.id)
+            )
 
         # Count total
-        count_query = select(func.count()).select_from(query.distinct().subquery())
+        count_query = select(func.count()).select_from(query.subquery())
         total_res = await self.db.execute(count_query)
         total = total_res.scalar_one()
 
         query = (
-            query.distinct()
-            .order_by(AIMatch.overall_confidence.desc())
+            query.order_by(AIMatch.overall_confidence.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -216,3 +230,27 @@ class MatchService:
 
         match_obj.status = MatchStatus.DISMISSED
         await self.db.commit()
+
+    @staticmethod
+    async def expire_matches_for_reports(
+        db: AsyncSession,
+        report_ids: list[uuid.UUID],
+    ) -> int:
+        """Mark stale open matches as EXPIRED when any referenced report leaves active pool."""
+        if not report_ids:
+            return 0
+        stmt = (
+            update(AIMatch)
+            .where(
+                AIMatch.status.in_(
+                    [MatchStatus.PENDING, MatchStatus.NOTIFIED, MatchStatus.VIEWED]
+                ),
+                or_(
+                    AIMatch.lost_report_id.in_(report_ids),
+                    AIMatch.found_report_id.in_(report_ids),
+                ),
+            )
+            .values(status=MatchStatus.EXPIRED)
+        )
+        res = await db.execute(stmt)
+        return int(res.rowcount or 0)

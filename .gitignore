@@ -53,6 +53,7 @@ coverage.xml
 *.pt
 *.pth
 *.onnx
+!backend/models/*.onnx
 *.bin
 models/cache/
 

@@ -47,6 +47,7 @@ async def list_reports(
     category_id: uuid.UUID | None = None,
     state: str | None = None,
     district: str | None = None,
+    search: str | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
@@ -59,6 +60,7 @@ async def list_reports(
         category_id=category_id,
         state=state,
         district=district,
+        search=search,
         page=page,
         page_size=page_size,
     )
@@ -159,7 +161,7 @@ async def upload_report_photos(
 
     uploaded_data = []
     for f in files:
-        content = await f.read()
+        content = await StorageService.read_upload_bytes_limited(f)
         uploaded_data.append((content, f.filename or "image.jpg"))
 
     service = ReportService(db)

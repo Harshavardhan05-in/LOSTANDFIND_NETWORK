@@ -80,6 +80,32 @@ class StorageService:
         return settings.MAX_FILE_SIZE_MB * 1024 * 1024
 
     @classmethod
+    async def read_upload_bytes_limited(
+        cls, upload_file, max_bytes: int | None = None, chunk_size: int = 65536
+    ) -> bytes:
+        """Read an UploadFile in bounded chunks, rejecting oversized payloads before full buffering."""
+        limit = max_bytes if max_bytes is not None else cls.get_max_file_bytes()
+        declared_size = getattr(upload_file, "size", None)
+        if isinstance(declared_size, int) and declared_size > limit:
+            raise ValidationError(
+                f"Image file exceeds maximum allowed size of {settings.MAX_FILE_SIZE_MB}MB."
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await upload_file.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValidationError(
+                    f"Image file exceeds maximum allowed size of {settings.MAX_FILE_SIZE_MB}MB."
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    @classmethod
     def validate_and_sanitize_image(
         cls, file_bytes: bytes, filename: str
     ) -> Tuple[Image.Image, str, str]:

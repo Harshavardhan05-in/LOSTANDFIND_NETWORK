@@ -122,5 +122,6 @@ class ReportResponse(BaseModel):
     updated_at: datetime
     photographs: list[ReportPhotoResponse] = Field(default_factory=list)
     private_details: PrivateItemDetailResponse | None = None
+    similarity_score: float | None = None
 
     model_config = ConfigDict(from_attributes=True)

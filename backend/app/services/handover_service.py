@@ -329,6 +329,10 @@ class HandoverService:
             lost.status = ReportStatus.RECOVERED
             found.status = ReportStatus.RECOVERED
 
+            from app.services.match_service import MatchService
+
+            await MatchService.expire_matches_for_reports(db, [lost.id, found.id])
+
             # Check if recovery record already exists
             rec_res = await db.execute(
                 select(RecoveryRecord).where(RecoveryRecord.handover_id == handover.id)

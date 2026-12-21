@@ -277,6 +277,17 @@ class AIService:
             # Reweight without images (50% text, 25% location, 25% time) for backward compatibility
             overall = (text_sim * 0.50) + (loc_sim * 0.25) + (time_sim * 0.25)
 
+        # 5. Category relevance check: strongly penalize cross-category pairs
+        lost_cat = getattr(lost_report, "category_id", None)
+        found_cat = getattr(found_report, "category_id", None)
+        if lost_cat is not None and found_cat is not None and lost_cat != found_cat:
+            overall *= 0.55
+            evidence_records.append({
+                "type": "category_mismatch",
+                "score": Decimal("0.5500"),
+                "description": "Category mismatch penalty applied across distinct item categories",
+            })
+
         overall = min(1.0, max(0.0, overall))
 
         return {

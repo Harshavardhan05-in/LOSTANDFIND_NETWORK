@@ -603,6 +603,17 @@ class AdminService:
         old_status = report.status.value if hasattr(report.status, "value") else str(report.status)
         report.status = ReportStatus(new_status)
 
+        if report.status in [
+            ReportStatus.RECOVERED,
+            ReportStatus.RETURNED,
+            ReportStatus.CLOSED,
+            ReportStatus.CANCELLED,
+            ReportStatus.EXPIRED,
+        ]:
+            from app.services.match_service import MatchService
+
+            await MatchService.expire_matches_for_reports(db, [report.id])
+
         await AuditService.log_action(
             db=db,
             user_id=admin_user.id,

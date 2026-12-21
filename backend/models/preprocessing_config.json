@@ -1,0 +1,30 @@
+{
+  "model_id": "apple/MobileCLIP-S0",
+  "checkpoint_file": "mobileclip_s0.pt",
+  "license": "apple-amlr",
+  "license_note": "Apple Machine Learning Research Model License: non-commercial scientific research and academic development only.",
+  "architecture": "FastViT (mci0) vision encoder only (reparameterized)",
+  "embed_dim": 512,
+  "l2_normalized_in_graph": true,
+  "onnx_input_name": "pixel_values",
+  "onnx_output_name": "image_embeddings",
+  "input_shape": ["batch_size", 3, 256, 256],
+  "input_dtype": "float32",
+  "preprocessing": {
+    "color_mode": "RGB",
+    "resize_short_edge": 256,
+    "interpolation": "bilinear",
+    "center_crop": [256, 256],
+    "rescale": "1.0 / 255.0",
+    "mean": [0.0, 0.0, 0.0],
+    "std": [1.0, 1.0, 1.0],
+    "layout": "NCHW"
+  },
+  "recommended_similarity_calibration": {
+    "raw_unrelated_range": [-0.03, 0.15],
+    "raw_same_category_range": [0.32, 0.54],
+    "raw_same_object_range": [0.65, 0.99],
+    "suggested_clamp_floor": 0.25,
+    "suggested_clamp_ceiling": 0.85
+  }
+}
