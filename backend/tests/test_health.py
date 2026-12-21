@@ -10,6 +10,7 @@ import sys
 import pytest
 import uvicorn.config
 
+from app.core.config import Settings
 from app.main import configure_app_logging
 
 
@@ -66,3 +67,12 @@ def test_app_logging_emits_info_to_stderr_without_duplication(caplog):
     assert len(output) == 1
     assert "[INFO] app.services.visual_embedding_service: Initialized MobileCLIP ONNX session (test)" in output[0]
     assert sum(1 for r in caplog.records if "Initialized MobileCLIP ONNX session (test)" in r.message) == 1
+
+
+def test_app_env_accepts_environment_alias():
+    """Verify APP_ENV resolves from either APP_ENV or ENVIRONMENT so health/security stay aligned."""
+    s_env_only = Settings(_env_file=None, ENVIRONMENT="production")
+    assert s_env_only.APP_ENV == "production"
+
+    s_app_env = Settings(_env_file=None, APP_ENV="staging", ENVIRONMENT="production")
+    assert s_app_env.APP_ENV == "staging"

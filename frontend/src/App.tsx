@@ -88,6 +88,7 @@ export const App: React.FC = () => {
             </Route>
 
             {/* ── Auth Routes ──────────────────────────────────────── */}
+            <Route path="/discover" element={<Navigate to="/dashboard/discover" replace />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />

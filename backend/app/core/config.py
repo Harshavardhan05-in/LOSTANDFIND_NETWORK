@@ -46,7 +46,10 @@ class Settings(BaseSettings):
     APP_DESCRIPTION: str = "Lost & Found Recovery Network"
     DEBUG: bool = False
     ENVIRONMENT: str = "development"  # development | staging | production
-    APP_ENV: str = "development"
+    APP_ENV: str = Field(
+        default="development",
+        validation_alias=AliasChoices("APP_ENV", "ENVIRONMENT"),
+    )
     SECRET_KEY: str = "change-me-in-production-super-secret-key"
 
     # ── Database ─────────────────────────────────────────────────────────
