@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -37,9 +37,12 @@ class PaymentService:
         payload: CreateOrderRequest,
     ) -> PaymentRecord:
         """Create a payment gateway order for item reward."""
-        # 1. Fetch claim
+        # 1. Fetch & lock claim to serialize concurrent order creation for the same claim
         claim_res = await db.execute(
-            select(Claim).where(Claim.id == payload.claim_id)
+            select(Claim)
+            .where(Claim.id == payload.claim_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         claim = claim_res.scalar_one_or_none()
         if not claim:
@@ -75,17 +78,49 @@ class PaymentService:
                 detail="Only the item owner can fund a monetary reward",
             )
 
-        # Check existing active or authorized payment for this claim
+        # Verify claim is in a fundable status
+        if claim.status in (ClaimStatus.REJECTED, ClaimStatus.CANCELLED, ClaimStatus.RESOLVED):
+            claim_status_str = claim.status.value if hasattr(claim.status, "value") else str(claim.status)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot fund a reward for a claim in {claim_status_str} status",
+            )
+
+        # Check existing active, authorized, or settled payment for this claim
         existing_res = await db.execute(
             select(PaymentRecord).where(
                 PaymentRecord.claim_id == claim.id,
                 PaymentRecord.status.in_(
-                    [PaymentStatus.CREATED, PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED]
+                    [
+                        PaymentStatus.CREATED,
+                        PaymentStatus.AUTHORIZED,
+                        PaymentStatus.CAPTURED,
+                        PaymentStatus.SETTLED,
+                    ]
                 ),
             )
         )
-        existing_payment = existing_res.scalar_one_or_none()
+        existing_payment = existing_res.scalars().first()
         if existing_payment:
+            existing_status = (
+                existing_payment.status.value
+                if hasattr(existing_payment.status, "value")
+                else str(existing_payment.status)
+            )
+            if existing_status == PaymentStatus.SETTLED.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Reward for this claim has already been settled",
+                )
+            if existing_status in (PaymentStatus.AUTHORIZED.value, PaymentStatus.CAPTURED.value):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"A reward payment for this claim is already {existing_status} in escrow",
+                )
+            if existing_status == PaymentStatus.CREATED.value and existing_payment.amount != payload.amount:
+                existing_payment.amount = payload.amount
+                await db.commit()
+                await db.refresh(existing_payment)
             return existing_payment
 
         # Generate unique order id
@@ -116,10 +151,31 @@ class PaymentService:
         payload: VerifyPaymentRequest,
     ) -> PaymentRecord:
         """Verify Razorpay payment signature and mark payment authorized (held in escrow)."""
-        res = await db.execute(
-            select(PaymentRecord).where(
+        # Lock Claim -> PaymentRecord in consistent hierarchy to prevent duplicate authorization
+        order_claim_res = await db.execute(
+            select(PaymentRecord.claim_id).where(
                 PaymentRecord.gateway_order_id == payload.razorpay_order_id
             )
+        )
+        claim_id_row = order_claim_res.scalar_one_or_none()
+        if not claim_id_row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Payment order not found",
+            )
+
+        await db.execute(
+            select(Claim)
+            .where(Claim.id == claim_id_row)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        res = await db.execute(
+            select(PaymentRecord)
+            .where(PaymentRecord.gateway_order_id == payload.razorpay_order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         payment = res.scalar_one_or_none()
         if not payment:
@@ -137,9 +193,42 @@ class PaymentService:
                 detail="Unauthorized to verify this payment",
             )
 
+        if payment.status != PaymentStatus.CREATED:
+            pay_status_str = payment.status.value if hasattr(payment.status, "value") else str(payment.status)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Payment order is already in {pay_status_str} status",
+            )
+
+        sibling_active_res = await db.execute(
+            select(PaymentRecord.id).where(
+                PaymentRecord.claim_id == payment.claim_id,
+                PaymentRecord.id != payment.id,
+                PaymentRecord.status.in_(
+                    [PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED, PaymentStatus.SETTLED]
+                ),
+            )
+        )
+        if sibling_active_res.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Another reward payment for this claim is already authorized or settled",
+            )
+
+        dup_pay_res = await db.execute(
+            select(PaymentRecord).where(
+                PaymentRecord.gateway_payment_id == payload.razorpay_payment_id,
+                PaymentRecord.id != payment.id,
+            )
+        )
+        if dup_pay_res.scalar_one_or_none():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment transaction ID has already been recorded",
+            )
+
         # Signature verification
-        # If Razorpay secret is configured and not running simulated test
-        if settings.RAZORPAY_KEY_SECRET and not payload.razorpay_signature.startswith("mock_"):
+        if settings.RAZORPAY_KEY_SECRET:
             body = f"{payload.razorpay_order_id}|{payload.razorpay_payment_id}"
             expected_signature = hmac.new(
                 settings.RAZORPAY_KEY_SECRET.encode("utf-8"),
@@ -154,10 +243,29 @@ class PaymentService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Invalid payment signature",
                 )
+        elif settings.APP_ENV.lower() == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Payment verification secret is not configured for production.",
+            )
 
-        payment.gateway_payment_id = payload.razorpay_payment_id
-        payment.gateway_signature = payload.razorpay_signature
-        payment.status = PaymentStatus.AUTHORIZED
+        upd = await db.execute(
+            update(PaymentRecord)
+            .where(
+                PaymentRecord.id == payment.id,
+                PaymentRecord.status == PaymentStatus.CREATED,
+            )
+            .values(
+                gateway_payment_id=payload.razorpay_payment_id,
+                gateway_signature=payload.razorpay_signature,
+                status=PaymentStatus.AUTHORIZED,
+            )
+        )
+        if upd.rowcount != 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payment order was already processed concurrently",
+            )
         await db.commit()
         await db.refresh(payment)
         return payment
@@ -166,19 +274,34 @@ class PaymentService:
     async def release_settlement(
         db: AsyncSession,
         claim_id: uuid.UUID,
+        commit: bool = True,
     ) -> PaymentRecord | None:
-        """Release authorized reward funds to finder's wallet upon completed handover."""
+        """Release authorized reward funds to finder's wallet atomically upon completed handover."""
         res = await db.execute(
-            select(PaymentRecord).where(
+            select(PaymentRecord)
+            .where(
                 PaymentRecord.claim_id == claim_id,
                 PaymentRecord.status.in_([PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED]),
             )
+            .order_by(PaymentRecord.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        payment = res.scalar_one_or_none()
+        payment = res.scalars().first()
         if not payment:
             return None
 
-        # Settle payment
+        # Conditional state transition prevents double settlement under concurrency
+        upd = await db.execute(
+            update(PaymentRecord)
+            .where(
+                PaymentRecord.id == payment.id,
+                PaymentRecord.status.in_([PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED]),
+            )
+            .values(status=PaymentStatus.SETTLED)
+        )
+        if upd.rowcount != 1:
+            return None
         payment.status = PaymentStatus.SETTLED
 
         # Credit finder's wallet and increase reputation
@@ -190,10 +313,14 @@ class PaymentService:
             reason=f"Reward payout settled for claim {claim_id}",
             reference_type="payment_reward",
             reference_id=payment.id,
+            commit=False,
         )
 
-        await db.commit()
-        await db.refresh(payment)
+        if commit:
+            await db.commit()
+            await db.refresh(payment)
+        else:
+            await db.flush()
         return payment
 
     @staticmethod
@@ -202,11 +329,25 @@ class PaymentService:
         claim_id: uuid.UUID,
         user: User,
     ) -> PaymentRecord | None:
-        """Get payment details for a claim."""
+        """Get latest payment details for a claim."""
         res = await db.execute(
-            select(PaymentRecord).where(PaymentRecord.claim_id == claim_id)
+            select(PaymentRecord)
+            .where(PaymentRecord.claim_id == claim_id)
+            .order_by(PaymentRecord.created_at.desc())
         )
-        payment = res.scalar_one_or_none()
+        records = list(res.scalars().all())
+        if not records:
+            return None
+        active_statuses = {
+            PaymentStatus.SETTLED.value,
+            PaymentStatus.AUTHORIZED.value,
+            PaymentStatus.CAPTURED.value,
+            PaymentStatus.CREATED.value,
+        }
+        payment = next(
+            (r for r in records if (r.status.value if hasattr(r.status, "value") else str(r.status)) in active_statuses),
+            records[0],
+        )
         if not payment:
             return None
 

@@ -12,7 +12,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.user import User, UserProfile
+from app.core.exceptions import ConflictError
+from app.models.user import AccountStatus, User, UserProfile
 from app.schemas.common import MessageResponse
 from app.schemas.user import UserResponse, UserUpdateRequest
 
@@ -53,7 +54,16 @@ async def update_current_user_profile(
     if payload.last_name:
         user.last_name = payload.last_name.strip()
     if payload.phone is not None:
-        user.phone = payload.phone.strip() if payload.phone else None
+        clean_phone = payload.phone.strip() if payload.phone.strip() else None
+        if clean_phone != user.phone:
+            if clean_phone:
+                dup = await db.execute(
+                    select(User).where(User.phone == clean_phone, User.id != user.id)
+                )
+                if dup.scalar_one_or_none():
+                    raise ConflictError("Phone number is already registered to another account.")
+            user.phone = clean_phone
+            user.phone_verified = False
     if payload.avatar_url is not None:
         user.avatar_url = payload.avatar_url
 
@@ -91,5 +101,9 @@ async def request_account_deletion(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Initiate account deletion workflow."""
-    return {"message": "Account deletion scheduled", "success": True}
+    """Deactivate the authenticated user's account."""
+    res = await db.execute(select(User).where(User.id == current_user.id))
+    user = res.scalar_one_or_none() or current_user
+    user.status = AccountStatus.DEACTIVATED
+    await db.commit()
+    return {"message": "Account deactivated successfully", "success": True}

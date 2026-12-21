@@ -280,14 +280,24 @@ async def test_workflow_c_super_admin_officer_management(
         status=AccountStatus.ACTIVE,
         email_verified=True,
     )
-    db_session.add(admin)
+    verified_candidate = User(
+        email="campus_officer_c@findnest.in",
+        password_hash=hash_password("OfficerPassword123!"),
+        first_name="Ramesh",
+        last_name="Venkatesh",
+        phone="+919876543211",
+        role=UserRole.INDIVIDUAL,
+        status=AccountStatus.ACTIVE,
+        email_verified=True,
+    )
+    db_session.add_all([admin, verified_candidate])
     await db_session.commit()
     await db_session.refresh(admin)
 
     admin_token = create_access_token(admin.id)
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
 
-    # 1. Super Admin adds new officer
+    # 1. Super Admin accredits/promotes verified user as Security Officer
     officer_payload = {
         "email": "campus_officer_c@findnest.in",
         "password": "OfficerPassword123!",

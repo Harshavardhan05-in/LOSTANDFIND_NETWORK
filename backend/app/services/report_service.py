@@ -266,6 +266,11 @@ class ReportService:
 
         # Apply updates
         update_data = payload.model_dump(exclude_unset=True)
+        if "reward_amount" in update_data and update_data["reward_amount"] is not None:
+            if update_data["reward_amount"] < 0:
+                raise ValidationError("Reward amount cannot be negative.")
+            if report.type == ReportType.FOUND:
+                update_data["reward_amount"] = Decimal(0)
         for key, val in update_data.items():
             setattr(report, key, val)
 

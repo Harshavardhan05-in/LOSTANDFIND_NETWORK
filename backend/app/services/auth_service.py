@@ -7,6 +7,7 @@ password hashing, and account security.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,17 +45,25 @@ class AuthService:
         if user.status != AccountStatus.ACTIVE:
             raise UnauthorizedError(f"Account is currently {user.status.value}. Please contact support.")
 
+        user.last_login = datetime.now(timezone.utc)
+        await self.db.commit()
         return user
 
     async def register_user(self, payload: RegisterRequest) -> User:
         """Register a new individual user account."""
         email = payload.email.lower().strip()
 
-        # Check existing user
+        # Check existing user by email or phone
         stmt = select(User).where(User.email == email)
         result = await self.db.execute(stmt)
         if result.scalar_one_or_none():
             raise ConflictError("An account with this email address already exists.")
+
+        clean_phone = payload.phone.strip() if payload.phone else None
+        if clean_phone:
+            phone_res = await self.db.execute(select(User).where(User.phone == clean_phone))
+            if phone_res.scalar_one_or_none():
+                raise ConflictError("An account with this phone number already exists.")
 
         # Create user
         new_user = User(
@@ -62,7 +71,7 @@ class AuthService:
             password_hash=hash_password(payload.password),
             first_name=payload.first_name.strip(),
             last_name=payload.last_name.strip(),
-            phone=payload.phone.strip() if payload.phone else None,
+            phone=clean_phone,
             role=UserRole.INDIVIDUAL,
             status=AccountStatus.ACTIVE,
             email_verified=False,
@@ -108,7 +117,10 @@ class AuthService:
         if not payload or not payload.get("sub"):
             raise UnauthorizedError("Invalid or expired refresh token.")
 
-        user_id = uuid.UUID(payload["sub"])
+        try:
+            user_id = uuid.UUID(str(payload["sub"]))
+        except (ValueError, TypeError):
+            raise UnauthorizedError("Invalid or expired refresh token.")
         stmt = select(User).where(User.id == user_id)
         result = await self.db.execute(stmt)
         user = result.scalar_one_or_none()

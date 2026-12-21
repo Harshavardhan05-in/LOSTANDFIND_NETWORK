@@ -19,6 +19,7 @@ from app.core.exceptions import ForbiddenError, NotFoundError
 from app.models.match import AIMatch, MatchEvidence, MatchStatus
 from app.models.report import Report, ReportStatus, ReportType
 from app.models.user import User, UserRole
+from app.schemas.match import MatchResponse
 from app.services.ai_service import AIService
 from app.services.visual_embedding_service import VisualEmbeddingService
 
@@ -194,7 +195,7 @@ class MatchService:
             query = query.where(
                 or_(AIMatch.lost_report_id == report_id, AIMatch.found_report_id == report_id)
             )
-        elif user.role != UserRole.SUPER_ADMIN:
+        if user.role != UserRole.SUPER_ADMIN:
             query = query.where(
                 or_(lost_alias.user_id == user.id, found_alias.user_id == user.id)
             )
@@ -210,9 +211,21 @@ class MatchService:
             .limit(page_size)
         )
         items_res = await self.db.execute(query)
-        items = list(items_res.scalars().all())
+        raw_items = list(items_res.scalars().all())
 
-        return items, total
+        # Redact counterparty private_details cleanly without mutating attached ORM relationships
+        sanitized_items: list[MatchResponse] = []
+        is_privileged = user.role in (UserRole.SUPER_ADMIN, UserRole.SECURITY_OFFICER)
+        for m in raw_items:
+            dto = MatchResponse.model_validate(m)
+            updates: dict = {}
+            if dto.lost_report and not is_privileged and dto.lost_report.user_id != user.id:
+                updates["lost_report"] = dto.lost_report.model_copy(update={"private_details": None})
+            if dto.found_report and not is_privileged and dto.found_report.user_id != user.id:
+                updates["found_report"] = dto.found_report.model_copy(update={"private_details": None})
+            sanitized_items.append(dto.model_copy(update=updates) if updates else dto)
+
+        return sanitized_items, total
 
     async def dismiss_match(self, match_id: uuid.UUID, user: User) -> None:
         """Dismiss a match recommendation."""

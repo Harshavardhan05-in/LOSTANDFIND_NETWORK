@@ -17,6 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.deps import require_role
+from app.core.exceptions import ValidationError
 from app.models.claim import Claim, ClaimStatus
 from app.models.user import SecurityOfficerProfile, User, UserRole
 from app.schemas.admin import OfficerAssignmentResponse, OfficerDutyUpdate
@@ -94,7 +95,11 @@ async def list_assigned_cases(
             )
         )
     if status_filter and status_filter != "all":
-        stmt = stmt.where(Claim.status == status_filter)
+        try:
+            parsed_status = ClaimStatus(status_filter.lower())
+        except ValueError:
+            raise ValidationError(f"Invalid claim status filter '{status_filter}'.")
+        stmt = stmt.where(Claim.status == parsed_status)
 
     res = await db.execute(stmt)
     return list(res.scalars().all())

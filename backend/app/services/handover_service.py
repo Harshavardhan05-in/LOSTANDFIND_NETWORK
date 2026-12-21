@@ -14,8 +14,9 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.claim import Claim, ClaimStatus
 from app.models.dispute import Dispute, DisputeStatus, DisputeType
@@ -160,13 +161,23 @@ class HandoverService:
         )
         existing_handover = handover_res.scalar_one_or_none()
         if existing_handover:
-            # Update the existing schedule details
+            # Reset prior confirmations when rescheduling a different date, time, location, or method
+            schedule_changed = (
+                existing_handover.method != schedule_in.method
+                or existing_handover.scheduled_date != schedule_in.scheduled_date
+                or existing_handover.scheduled_time != schedule_in.scheduled_time
+                or existing_handover.location_description != schedule_in.location_description
+            )
             existing_handover.method = schedule_in.method
             existing_handover.scheduled_date = schedule_in.scheduled_date
             existing_handover.scheduled_time = schedule_in.scheduled_time
             existing_handover.location_description = schedule_in.location_description
             existing_handover.location_lat = schedule_in.location_lat
             existing_handover.location_lon = schedule_in.location_lon
+            if schedule_changed:
+                existing_handover.owner_confirmed = False
+                existing_handover.finder_confirmed = False
+                existing_handover.status = HandoverStatus.SCHEDULED
             if schedule_in.notes:
                 existing_handover.notes = schedule_in.notes
             await db.commit()
@@ -229,7 +240,10 @@ class HandoverService:
         )
         claim = claim_res.scalar_one_or_none()
         if not claim:
-            return handover
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Associated claim not found",
+            )
 
         lost_res = await db.execute(
             select(Report).where(Report.id == claim.lost_report_id)
@@ -267,28 +281,55 @@ class HandoverService:
         the handover transitions to COMPLETED, a RecoveryRecord is created, and
         the reports are marked RECOVERED.
         """
-        handover = await HandoverService.get_handover_by_id(db, handover_id, current_user)
+        # Auth & existence check first, then acquire deterministic row lock (HandoverRecord -> Claim)
+        await HandoverService.get_handover_by_id(db, handover_id, current_user)
 
-        if handover.status in (HandoverStatus.COMPLETED, HandoverStatus.CANCELLED):
+        locked_h_res = await db.execute(
+            select(HandoverRecord)
+            .where(HandoverRecord.id == handover_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        handover = locked_h_res.scalar_one_or_none()
+        if not handover:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Handover record not found",
+            )
+
+        if handover.status in (
+            HandoverStatus.COMPLETED,
+            HandoverStatus.CANCELLED,
+            HandoverStatus.DISPUTED,
+            HandoverStatus.FAILED,
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Handover is already {handover.status.value}",
+                detail=f"Cannot confirm handover in {handover.status.value} status",
             )
 
         claim_res = await db.execute(
-            select(Claim).where(Claim.id == handover.claim_id)
+            select(Claim)
+            .where(Claim.id == handover.claim_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        claim = claim_res.scalar_one()
+        claim = claim_res.scalar_one_or_none()
+        if not claim:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Associated claim not found")
 
         lost_res = await db.execute(
             select(Report).where(Report.id == claim.lost_report_id)
         )
-        lost = lost_res.scalar_one()
+        lost = lost_res.scalar_one_or_none()
 
         found_res = await db.execute(
             select(Report).where(Report.id == claim.found_report_id)
         )
-        found = found_res.scalar_one()
+        found = found_res.scalar_one_or_none()
+
+        if not lost or not found:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Associated reports not found")
 
         is_owner = current_user.id in (claim.claimant_id, lost.user_id)
         is_finder = current_user.id == found.user_id
@@ -305,9 +346,18 @@ class HandoverService:
         if is_finder:
             handover.finder_confirmed = True
 
-        # If officer confirms, and it's officer-coordinated, mark both or officer verified
+        # If officer confirms an officer-coordinated handover, verify authority before completing
         if is_officer:
-            handover.officer_id = current_user.id
+            if (
+                handover.officer_id is not None
+                and handover.officer_id != current_user.id
+                and current_user.role != UserRole.SUPER_ADMIN
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only the assigned officer or a Super Admin can confirm this handover",
+                )
+            handover.officer_id = handover.officer_id or current_user.id
             if handover.method == HandoverMethod.OFFICER_COORDINATED:
                 handover.owner_confirmed = True
                 handover.finder_confirmed = True
@@ -315,12 +365,38 @@ class HandoverService:
         recovery: RecoveryRecord | None = None
         now = datetime.now(timezone.utc)
 
-        # Both confirmed -> Complete recovery
+        # Both confirmed -> Complete recovery atomically (only one concurrent transition wins)
         if handover.owner_confirmed and handover.finder_confirmed:
+            updated_notes = (
+                (handover.notes or "") + f"\nConfirmation note: {payload.notes}"
+                if payload.notes
+                else handover.notes
+            )
+            transition_res = await db.execute(
+                update(HandoverRecord)
+                .where(
+                    HandoverRecord.id == handover.id,
+                    HandoverRecord.status.in_(
+                        [HandoverStatus.SCHEDULED, HandoverStatus.IN_PROGRESS]
+                    ),
+                )
+                .values(
+                    status=HandoverStatus.COMPLETED,
+                    completed_at=now,
+                    owner_confirmed=True,
+                    finder_confirmed=True,
+                    officer_id=handover.officer_id,
+                    notes=updated_notes,
+                )
+            )
+            if transition_res.rowcount != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Handover has already been completed or updated concurrently",
+                )
             handover.status = HandoverStatus.COMPLETED
             handover.completed_at = now
-            if payload.notes:
-                handover.notes = (handover.notes or "") + f"\nConfirmation note: {payload.notes}"
+            handover.notes = updated_notes
 
             # Update claim status
             claim.status = ClaimStatus.RESOLVED
@@ -354,7 +430,7 @@ class HandoverService:
             from app.services.payment_service import PaymentService
             from app.services.wallet_service import WalletService
 
-            await PaymentService.release_settlement(db, claim.id)
+            await PaymentService.release_settlement(db, claim.id, commit=False)
             await WalletService.award_reputation_and_credits(
                 db=db,
                 user_id=found.user_id,
@@ -363,6 +439,7 @@ class HandoverService:
                 reason="Finder reputation reward for confirmed item return",
                 reference_type="handover_recovery",
                 reference_id=handover.id,
+                commit=False,
             )
         else:
             handover.status = HandoverStatus.IN_PROGRESS
@@ -385,6 +462,16 @@ class HandoverService:
     ) -> Dispute:
         """Raise a dispute during the handover process."""
         handover = await HandoverService.get_handover_by_id(db, handover_id, current_user)
+
+        if handover.status in (
+            HandoverStatus.COMPLETED,
+            HandoverStatus.CANCELLED,
+            HandoverStatus.DISPUTED,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot raise a dispute on a handover in {handover.status.value} status",
+            )
 
         handover.status = HandoverStatus.DISPUTED
 
@@ -422,15 +509,22 @@ class HandoverService:
             )
             return list(res.scalars().all())
 
-        # For individual users, find claims where user is claimant or finder
+        # For individual users, find claims where user is claimant, lost owner, or finder
+        lost_alias = aliased(Report)
+        found_alias = aliased(Report)
         res = await db.execute(
             select(HandoverRecord)
             .join(Claim, HandoverRecord.claim_id == Claim.id)
-            .join(Report, Claim.lost_report_id == Report.id)
+            .join(lost_alias, Claim.lost_report_id == lost_alias.id)
+            .join(found_alias, Claim.found_report_id == found_alias.id)
             .where(
-                (Claim.claimant_id == current_user.id)
-                | (Report.user_id == current_user.id)
+                or_(
+                    Claim.claimant_id == current_user.id,
+                    lost_alias.user_id == current_user.id,
+                    found_alias.user_id == current_user.id,
+                )
             )
+            .distinct()
             .order_by(HandoverRecord.created_at.desc())
         )
         return list(res.scalars().all())

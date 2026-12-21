@@ -54,7 +54,19 @@ class OfficerService:
         if payload.is_available is not None:
             profile.is_available = payload.is_available
         if payload.badge_number:
-            profile.badge_number = payload.badge_number
+            clean_badge = payload.badge_number.strip()
+            dup = await db.execute(
+                select(SecurityOfficerProfile).where(
+                    SecurityOfficerProfile.badge_number == clean_badge,
+                    SecurityOfficerProfile.user_id != officer.id,
+                )
+            )
+            if dup.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Badge number is already assigned to another officer",
+                )
+            profile.badge_number = clean_badge
 
         await db.commit()
         await db.refresh(profile)
@@ -67,7 +79,7 @@ class OfficerService:
         """Compute officer specific dashboard stats and case queue."""
         profile = await OfficerService.get_or_create_profile(db, officer.id)
 
-        # Assigned claims
+        # Assigned claims (DB-derived active case counts across all open review states)
         assigned_c_res = await db.execute(
             select(func.count(Claim.id)).where(
                 Claim.assigned_officer_id == officer.id,
@@ -75,6 +87,20 @@ class OfficerService:
             )
         )
         assigned_claims_count = assigned_c_res.scalar_one()
+
+        total_active_assigned_res = await db.execute(
+            select(func.count(Claim.id)).where(
+                Claim.assigned_officer_id == officer.id,
+                Claim.status.in_(
+                    [
+                        ClaimStatus.PENDING,
+                        ClaimStatus.UNDER_REVIEW,
+                        ClaimStatus.MORE_EVIDENCE_REQUIRED,
+                    ]
+                ),
+            )
+        )
+        db_active_cases_count = int(total_active_assigned_res.scalar_one() or 0)
 
         # Pending unassigned claims
         pending_c_res = await db.execute(
@@ -99,7 +125,7 @@ class OfficerService:
             "badge_number": profile.badge_number,
             "is_available": profile.is_available,
             "is_verified": profile.is_verified,
-            "current_active_cases": profile.current_active_cases,
+            "current_active_cases": db_active_cases_count,
             "max_active_cases": profile.max_active_cases,
             "active_assigned_claims": assigned_claims_count,
             "pending_unassigned_claims": unassigned_claims_count,
@@ -122,6 +148,40 @@ class OfficerService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Claim not found",
             )
+
+        if claim.status in (
+            ClaimStatus.APPROVED,
+            ClaimStatus.REJECTED,
+            ClaimStatus.RESOLVED,
+            ClaimStatus.CANCELLED,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot assign claim in {claim.status.value} status",
+            )
+
+        if (
+            claim.assigned_officer_id is not None
+            and claim.assigned_officer_id != assigner.id
+            and assigner.role != UserRole.SUPER_ADMIN
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the currently assigned officer or a Super Admin can reassign this claim",
+            )
+
+        officer_res = await db.execute(select(User).where(User.id == officer_id))
+        target_officer = officer_res.scalar_one_or_none()
+        if not target_officer or target_officer.role not in (
+            UserRole.SECURITY_OFFICER,
+            UserRole.SUPER_ADMIN,
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Target assignee must be an accredited Security Officer or Super Admin",
+            )
+
+        previous_officer_id = claim.assigned_officer_id
 
         # Update claim assigned officer
         claim.assigned_officer_id = officer_id
@@ -148,6 +208,31 @@ class OfficerService:
         else:
             assignment.status = AssignmentStatus.ACCEPTED
             assignment.notes = notes
+
+        await db.flush()
+
+        # Keep officer active case counters synchronized
+        for uid in {previous_officer_id, officer_id}:
+            if uid is None:
+                continue
+            prof_res = await db.execute(
+                select(SecurityOfficerProfile).where(SecurityOfficerProfile.user_id == uid)
+            )
+            off_prof = prof_res.scalar_one_or_none()
+            if off_prof:
+                active_cnt = await db.scalar(
+                    select(func.count(Claim.id)).where(
+                        Claim.assigned_officer_id == uid,
+                        Claim.status.in_(
+                            [
+                                ClaimStatus.PENDING,
+                                ClaimStatus.UNDER_REVIEW,
+                                ClaimStatus.MORE_EVIDENCE_REQUIRED,
+                            ]
+                        ),
+                    )
+                )
+                off_prof.current_active_cases = int(active_cnt or 0)
 
         await db.commit()
         await db.refresh(assignment)

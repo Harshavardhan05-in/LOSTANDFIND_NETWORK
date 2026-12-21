@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from decimal import Decimal
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import User, UserProfile
@@ -26,24 +27,35 @@ class WalletService:
 
     @staticmethod
     async def get_or_create_account(
-        db: AsyncSession, user_id: uuid.UUID
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        commit: bool = True,
     ) -> CreditAccount:
-        """Fetch existing credit account or create a new one."""
+        """Fetch existing credit account or create a new one concurrency-safely."""
         res = await db.execute(
             select(CreditAccount).where(CreditAccount.user_id == user_id)
         )
         account = res.scalar_one_or_none()
         if not account:
-            account = CreditAccount(
-                user_id=user_id,
-                balance=Decimal("0.00"),
-                total_earned=Decimal("0.00"),
-                total_spent=Decimal("0.00"),
-                is_frozen=False,
-            )
-            db.add(account)
-            await db.commit()
-            await db.refresh(account)
+            try:
+                async with db.begin_nested():
+                    account = CreditAccount(
+                        user_id=user_id,
+                        balance=Decimal("0.00"),
+                        total_earned=Decimal("0.00"),
+                        total_spent=Decimal("0.00"),
+                        is_frozen=False,
+                    )
+                    db.add(account)
+                    await db.flush()
+            except IntegrityError:
+                res = await db.execute(
+                    select(CreditAccount).where(CreditAccount.user_id == user_id)
+                )
+                account = res.scalar_one()
+            if commit:
+                await db.commit()
+                await db.refresh(account)
         return account
 
     @staticmethod
@@ -55,17 +67,51 @@ class WalletService:
         reason: str = "Successful item recovery",
         reference_type: str | None = None,
         reference_id: uuid.UUID | None = None,
+        commit: bool = True,
     ) -> CreditAccount:
-        """Award reputation points and optional platform credits to a user."""
-        account = await WalletService.get_or_create_account(db, user_id)
+        """Award reputation points and optional platform credits to a user idempotently."""
+        account = await WalletService.get_or_create_account(db, user_id, commit=False)
+
+        # Lock CreditAccount row deterministically before checking/applying credits & reputation
+        locked_acc_res = await db.execute(
+            select(CreditAccount)
+            .where(CreditAccount.id == account.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        account = locked_acc_res.scalar_one()
+
+        if reference_type and reference_id:
+            dup_rep = await db.execute(
+                select(ReputationHistory.id).where(
+                    ReputationHistory.user_id == user_id,
+                    ReputationHistory.reference_type == reference_type,
+                    ReputationHistory.reference_id == reference_id,
+                )
+            )
+            dup_tx = None
+            if credit_amount > Decimal("0.00"):
+                dup_tx = (
+                    await db.execute(
+                        select(CreditTransaction.id).where(
+                            CreditTransaction.account_id == account.id,
+                            CreditTransaction.reference_type == reference_type,
+                            CreditTransaction.reference_id == reference_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+            if dup_rep.scalar_one_or_none() or dup_tx:
+                return account
 
         # 1. Update user profile trust score
         prof_res = await db.execute(
-            select(UserProfile).where(UserProfile.user_id == user_id)
+            select(UserProfile)
+            .where(UserProfile.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         profile = prof_res.scalar_one_or_none()
         if profile:
-            # Increase trust score (e.g. 5 points = +0.5 trust score, max 5.0 or 100.0)
             profile.trust_score = min(
                 Decimal("100.00"), profile.trust_score + Decimal(str(points))
             )
@@ -104,8 +150,11 @@ class WalletService:
             )
             db.add(tx)
 
-        await db.commit()
-        await db.refresh(account)
+        if commit:
+            await db.commit()
+            await db.refresh(account)
+        else:
+            await db.flush()
         return account
 
     @staticmethod

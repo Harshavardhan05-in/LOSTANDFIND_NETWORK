@@ -25,7 +25,6 @@ from app.models.payment import PaymentRecord, PaymentStatus
 from app.models.report import Report, ReportPhotograph, ReportStatus, ReportType
 from app.models.user import AccountStatus, SecurityOfficerProfile, User, UserProfile, UserRole
 from app.models.wallet import CreditAccount
-from app.core.security import hash_password
 from app.schemas.admin import (
     AdminUserUpdate,
     DashboardStatsResponse,
@@ -172,6 +171,18 @@ class AdminService:
                 detail="User not found",
             )
 
+        if target.id == admin_user.id:
+            if payload.role is not None and payload.role != UserRole.SUPER_ADMIN:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Super Admins cannot demote their own role.",
+                )
+            if payload.status is not None and payload.status != AccountStatus.ACTIVE:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Super Admins cannot suspend or deactivate their own account.",
+                )
+
         old_values = {
             "role": target.role.value if hasattr(target.role, "value") else str(target.role),
             "status": target.status.value if hasattr(target.status, "value") else str(target.status),
@@ -204,6 +215,7 @@ class AdminService:
             old_values=old_values,
             new_values=new_values,
             reason=payload.reason,
+            commit=False,
         )
 
         await db.commit()
@@ -217,8 +229,15 @@ class AdminService:
     ) -> list[Dispute]:
         """List platform disputes."""
         stmt = select(Dispute).order_by(Dispute.created_at.desc())
-        if status:
-            stmt = stmt.where(Dispute.status == status)
+        if status and status != "all":
+            try:
+                parsed_status = DisputeStatus(status.lower())
+            except ValueError:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid dispute status '{status}'",
+                )
+            stmt = stmt.where(Dispute.status == parsed_status)
         res = await db.execute(stmt)
         return list(res.scalars().all())
 
@@ -238,8 +257,21 @@ class AdminService:
                 detail="Dispute not found",
             )
 
+        if dispute.status in (DisputeStatus.RESOLVED, DisputeStatus.CLOSED):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Dispute is already {dispute.status.value}.",
+            )
+
+        target_status_raw = (payload.status or "").lower().strip()
+        if target_status_raw not in ("resolved", "closed"):
+            raise HTTPException(
+                status_code=422,
+                detail="Dispute resolution status must be 'resolved' or 'closed'.",
+            )
+
         old_status = dispute.status
-        dispute.status = DisputeStatus.RESOLVED if payload.status == "resolved" else DisputeStatus.CLOSED
+        dispute.status = DisputeStatus.RESOLVED if target_status_raw == "resolved" else DisputeStatus.CLOSED
         dispute.resolution = payload.resolution
         dispute.resolved_at = datetime.now(timezone.utc)
         dispute.assigned_to = admin_user.id
@@ -253,6 +285,7 @@ class AdminService:
             old_values={"status": old_status},
             new_values={"status": dispute.status, "resolution": payload.resolution},
             reason=payload.resolution,
+            commit=False,
         )
 
         await db.commit()
@@ -281,30 +314,57 @@ class AdminService:
         user_res = await db.execute(select(User).where(User.email == email))
         user = user_res.scalar_one_or_none()
 
+        if payload.organization_id is not None:
+            org_res = await db.execute(
+                select(Organization).where(Organization.id == payload.organization_id)
+            )
+            if not org_res.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=422,
+                    detail="Referenced organization does not exist.",
+                )
+
+        clean_phone = payload.phone.strip() if payload.phone else None
+        if clean_phone:
+            phone_stmt = select(User).where(User.phone == clean_phone)
+            if user:
+                phone_stmt = phone_stmt.where(User.id != user.id)
+            if (await db.execute(phone_stmt)).scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Phone number is already registered to another user.",
+                )
+
         if user:
-            # Promote existing user
+            if user.role == UserRole.SUPER_ADMIN:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot overwrite a Super Admin account as a Security Officer.",
+                )
+            if not user.email_verified:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot promote user to Security Officer before their email address is verified.",
+                )
+            if user.status != AccountStatus.ACTIVE:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot promote an inactive or suspended account to Security Officer.",
+                )
+            # Promote existing verified user
             user.role = UserRole.SECURITY_OFFICER
-            user.status = AccountStatus.ACTIVE
             user.first_name = payload.first_name.strip()
             user.last_name = payload.last_name.strip()
-            if payload.phone:
-                user.phone = payload.phone.strip()
+            if clean_phone:
+                user.phone = clean_phone
         else:
-            # Create new user
-            user = User(
-                email=email,
-                password_hash=hash_password(payload.password),
-                first_name=payload.first_name.strip(),
-                last_name=payload.last_name.strip(),
-                phone=payload.phone.strip() if payload.phone else None,
-                role=UserRole.SECURITY_OFFICER,
-                status=AccountStatus.ACTIVE,
-                email_verified=True,
-                phone_verified=True,
-                must_change_password=False,
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Cannot provision a new unverified Security Officer account while email verification "
+                    "is unavailable. Have the user register and verify their email before promoting them."
+                ),
             )
-            db.add(user)
-            await db.flush()
 
         # Profile
         prof_res = await db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
@@ -354,6 +414,7 @@ class AdminService:
             old_values={},
             new_values={"badge_number": badge, "station": payload.station, "district": payload.district},
             reason=f"Accredited Security Officer {user.first_name} {user.last_name} at station {payload.station}",
+            commit=False,
         )
 
         await db.commit()
@@ -406,7 +467,7 @@ class AdminService:
 
             # compute total recoveries
             clearances = await db.scalar(
-                select(func.count(RecoveryRecord.id)).where(RecoveryRecord.verified_by_officer_id == off.id)
+                select(func.count(RecoveryRecord.id)).where(RecoveryRecord.verified_by == off.id)
             ) or (user_p.total_recoveries if user_p else 0)
 
             badge = sec_prof.badge_number if sec_prof else f"SO-{off.id.hex[:4].upper()}"
@@ -444,7 +505,7 @@ class AdminService:
         """Modify officer status, badge, availability, or jurisdiction."""
         user_res = await db.execute(select(User).where(User.id == officer_id))
         user = user_res.scalar_one_or_none()
-        if not user:
+        if not user or user.role != UserRole.SECURITY_OFFICER:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Officer not found")
 
         sec_res = await db.execute(select(SecurityOfficerProfile).where(SecurityOfficerProfile.user_id == user.id))
@@ -468,9 +529,30 @@ class AdminService:
         if payload.status:
             user.status = payload.status
         if payload.phone:
-            user.phone = payload.phone
+            clean_phone = payload.phone.strip()
+            dup_phone = await db.execute(
+                select(User).where(User.phone == clean_phone, User.id != user.id)
+            )
+            if dup_phone.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Phone number is already registered to another user.",
+                )
+            user.phone = clean_phone
         if payload.badge_number:
-            sec_prof.badge_number = payload.badge_number
+            clean_badge = payload.badge_number.strip()
+            dup_badge = await db.execute(
+                select(SecurityOfficerProfile).where(
+                    SecurityOfficerProfile.badge_number == clean_badge,
+                    SecurityOfficerProfile.user_id != user.id,
+                )
+            )
+            if dup_badge.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Badge number is already assigned to another officer.",
+                )
+            sec_prof.badge_number = clean_badge
         if payload.is_available is not None:
             sec_prof.is_available = payload.is_available
         if payload.max_active_cases is not None:
@@ -497,10 +579,18 @@ class AdminService:
             old_values=old_values,
             new_values=new_values,
             reason=f"Updated Security Officer {user.first_name} {user.last_name}",
+            commit=False,
         )
 
         await db.commit()
         await db.refresh(user)
+
+        active_cases_count = await db.scalar(
+            select(func.count(Claim.id)).where(
+                Claim.assigned_officer_id == user.id,
+                Claim.status.in_([ClaimStatus.PENDING, ClaimStatus.UNDER_REVIEW, ClaimStatus.MORE_EVIDENCE_REQUIRED]),
+            )
+        ) or 0
 
         return {
             "id": user.id,
@@ -515,7 +605,7 @@ class AdminService:
             "state": user_p.state or "Telangana",
             "status": user.status.value,
             "is_available": sec_prof.is_available,
-            "active_cases": sec_prof.current_active_cases,
+            "active_cases": active_cases_count,
             "total_clearances": user_p.total_recoveries,
             "joined_date": user.created_at.strftime("%d %b %Y"),
         }
@@ -545,6 +635,7 @@ class AdminService:
             old_values=old_val,
             new_values=_PLATFORM_SETTINGS,
             reason="Updated platform neural weights and operational parameters",
+            commit=False,
         )
         await db.commit()
         return _PLATFORM_SETTINGS
@@ -563,9 +654,17 @@ class AdminService:
             .order_by(Report.created_at.desc())
         )
         if report_type and report_type != "all":
-            stmt = stmt.where(Report.type == report_type)
+            try:
+                parsed_type = ReportType(report_type.lower())
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid report type '{report_type}'")
+            stmt = stmt.where(Report.type == parsed_type)
         if status and status != "all":
-            stmt = stmt.where(Report.status == status)
+            try:
+                parsed_status = ReportStatus(status.lower())
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid report status '{status}'")
+            stmt = stmt.where(Report.status == parsed_status)
         stmt = stmt.limit(limit)
 
         res = await db.execute(stmt)
@@ -601,7 +700,10 @@ class AdminService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
 
         old_status = report.status.value if hasattr(report.status, "value") else str(report.status)
-        report.status = ReportStatus(new_status)
+        try:
+            report.status = ReportStatus(new_status.lower())
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Invalid report status '{new_status}'")
 
         if report.status in [
             ReportStatus.RECOVERED,
@@ -621,8 +723,9 @@ class AdminService:
             resource_type="report",
             resource_id=report.id,
             old_values={"status": old_status},
-            new_values={"status": new_status},
-            reason=reason or f"Admin changed report status to {new_status}",
+            new_values={"status": report.status.value},
+            reason=reason or f"Admin changed report status to {report.status.value}",
+            commit=False,
         )
         await db.commit()
         await db.refresh(report)
@@ -635,9 +738,13 @@ class AdminService:
         payload: OrganizationCreate,
     ) -> Organization:
         """Create a new registered organization."""
+        try:
+            org_type = OrgType(payload.type.lower())
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"Invalid organization type '{payload.type}'")
         org = Organization(
             name=payload.name,
-            type=OrgType(payload.type.lower()),
+            type=org_type,
             description=payload.description,
             address=payload.address,
             state=payload.state,
@@ -650,6 +757,18 @@ class AdminService:
             verified_at=datetime.now(timezone.utc),
         )
         db.add(org)
+        await db.flush()
+        await AuditService.log_action(
+            db=db,
+            user_id=admin_user.id,
+            action="admin_create_organization",
+            resource_type="organization",
+            resource_id=org.id,
+            old_values={},
+            new_values={"name": org.name, "type": org.type.value, "status": org.status.value},
+            reason=f"Registered organization {org.name}",
+            commit=False,
+        )
         await db.commit()
         await db.refresh(org)
         return org
@@ -662,7 +781,11 @@ class AdminService:
         """List platform organizations."""
         stmt = select(Organization).order_by(Organization.created_at.desc())
         if status and status != "all":
-            stmt = stmt.where(Organization.status == OrgStatus(status.lower()))
+            try:
+                parsed_status = OrgStatus(status.lower())
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid organization status '{status}'")
+            stmt = stmt.where(Organization.status == parsed_status)
         res = await db.execute(stmt)
         return list(res.scalars().all())
 
@@ -679,10 +802,19 @@ class AdminService:
         if not org:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
 
+        old_values = {
+            "name": org.name,
+            "type": org.type.value if hasattr(org.type, "value") else str(org.type),
+            "status": org.status.value if hasattr(org.status, "value") else str(org.status),
+        }
+
         if payload.name:
             org.name = payload.name
         if payload.type:
-            org.type = OrgType(payload.type.lower())
+            try:
+                org.type = OrgType(payload.type.lower())
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid organization type '{payload.type}'")
         if payload.description is not None:
             org.description = payload.description
         if payload.address is not None:
@@ -698,7 +830,26 @@ class AdminService:
         if payload.contact_phone is not None:
             org.contact_phone = payload.contact_phone
         if payload.status:
-            org.status = OrgStatus(payload.status.lower())
+            try:
+                org.status = OrgStatus(payload.status.lower())
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"Invalid organization status '{payload.status}'")
+
+        await AuditService.log_action(
+            db=db,
+            user_id=admin_user.id,
+            action="admin_update_organization",
+            resource_type="organization",
+            resource_id=org.id,
+            old_values=old_values,
+            new_values={
+                "name": org.name,
+                "type": org.type.value if hasattr(org.type, "value") else str(org.type),
+                "status": org.status.value if hasattr(org.status, "value") else str(org.status),
+            },
+            reason=f"Updated organization {org.name}",
+            commit=False,
+        )
 
         await db.commit()
         await db.refresh(org)

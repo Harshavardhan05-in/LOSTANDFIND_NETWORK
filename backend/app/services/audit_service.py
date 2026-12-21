@@ -26,6 +26,7 @@ class AuditService:
         new_values: dict | None = None,
         reason: str | None = None,
         ip_address: str | None = None,
+        commit: bool = True,
     ) -> AuditLog:
         """Create an immutable audit log record."""
         log = AuditLog(
@@ -39,6 +40,9 @@ class AuditService:
             ip_address=ip_address,
         )
         db.add(log)
-        await db.commit()
-        await db.refresh(log)
+        if commit:
+            await db.commit()
+            await db.refresh(log)
+        else:
+            await db.flush()
         return log

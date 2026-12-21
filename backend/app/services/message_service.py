@@ -13,7 +13,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.exceptions import ForbiddenError, NotFoundError
+from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
+from app.models.claim import Claim
 from app.models.message import (
     Conversation,
     ConversationStatus,
@@ -68,10 +69,16 @@ class MessageService:
         if not conv:
             raise NotFoundError("Conversation not found.")
 
-        # Authorization check: must be participant, or officer/admin
+        # Authorization check: participant, SUPER_ADMIN, or assigned SECURITY_OFFICER
         is_participant = user.id in [conv.participant_1_id, conv.participant_2_id]
-        is_staff = user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
-        if not (is_participant or is_staff):
+        is_authorized_staff = user.role == UserRole.SUPER_ADMIN
+        if not is_participant and user.role == UserRole.SECURITY_OFFICER:
+            claim_res = await self.db.execute(select(Claim).where(Claim.id == conv.claim_id))
+            claim_obj = claim_res.scalar_one_or_none()
+            is_authorized_staff = bool(
+                claim_obj and (claim_obj.assigned_officer_id in (None, user.id))
+            )
+        if not (is_participant or is_authorized_staff):
             raise ForbiddenError("Unauthorized to view this conversation.")
 
         query = (
@@ -89,13 +96,14 @@ class MessageService:
         items_res = await self.db.execute(query)
         items = list(items_res.scalars().all())
 
-        # Mark unread incoming messages as read
-        now = datetime.now(timezone.utc)
-        for msg in items:
-            if msg.sender_id != user.id and not msg.is_read:
-                msg.is_read = True
-                msg.read_at = now
-        await self.db.commit()
+        # Only participants mark incoming counterparty messages as read (not observing staff)
+        if is_participant:
+            now = datetime.now(timezone.utc)
+            for msg in items:
+                if msg.sender_id != user.id and not msg.is_read:
+                    msg.is_read = True
+                    msg.read_at = now
+            await self.db.commit()
 
         return items, total
 
@@ -116,15 +124,25 @@ class MessageService:
         if conv.status != ConversationStatus.ACTIVE:
             raise ForbiddenError("This conversation is currently blocked or closed.")
 
+        clean_content = payload.content.strip()
+        if not clean_content:
+            raise ValidationError("Message content cannot be blank.")
+
         is_participant = sender.id in [conv.participant_1_id, conv.participant_2_id]
-        is_staff = sender.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
-        if not (is_participant or is_staff):
+        is_authorized_staff = sender.role == UserRole.SUPER_ADMIN
+        if not is_participant and sender.role == UserRole.SECURITY_OFFICER:
+            claim_res = await self.db.execute(select(Claim).where(Claim.id == conv.claim_id))
+            claim_obj = claim_res.scalar_one_or_none()
+            is_authorized_staff = bool(
+                claim_obj and (claim_obj.assigned_officer_id in (None, sender.id))
+            )
+        if not (is_participant or is_authorized_staff):
             raise ForbiddenError("Unauthorized to send messages in this conversation.")
 
         new_message = Message(
             conversation_id=conversation_id,
             sender_id=sender.id,
-            content=payload.content.strip(),
+            content=clean_content,
             message_type=payload.message_type,
             is_read=False,
         )

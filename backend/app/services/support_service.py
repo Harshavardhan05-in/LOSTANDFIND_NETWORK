@@ -19,11 +19,34 @@ from app.models.support import (
     TicketStatus,
 )
 from app.models.user import User, UserRole
-from app.schemas.support import TicketCreate, TicketResponseCreate, TicketUpdate
+from app.schemas.support import (
+    SupportTicketResponse,
+    TicketCreate,
+    TicketResponseCreate,
+    TicketResponseSchema,
+    TicketUpdate,
+)
 
 
 class SupportService:
     """Service handling support inquiries and tickets."""
+
+    @staticmethod
+    def _serialize_for_caller(
+        ticket: SupportTicket,
+        user: User | None,
+    ) -> SupportTicketResponse:
+        """Serialize support ticket while stripping internal staff notes for non-staff callers."""
+        is_staff = bool(user and user.role in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN))
+        serialized = SupportTicketResponse.model_validate(ticket)
+        if is_staff:
+            return serialized
+        visible_responses = [
+            TicketResponseSchema.model_validate(r)
+            for r in (ticket.responses or [])
+            if not r.is_internal
+        ]
+        return serialized.model_copy(update={"responses": visible_responses})
 
     @staticmethod
     async def create_ticket(
@@ -56,11 +79,13 @@ class SupportService:
         db: AsyncSession,
         ticket_ref: str,
         user: User | None = None,
-    ) -> SupportTicket:
-        """Get support ticket by UUID or ticket number."""
+    ) -> SupportTicketResponse:
+        """Get support ticket by UUID or ticket number with strict access and privacy checks."""
         query = select(SupportTicket)
+        is_uuid_lookup = False
         try:
             val_uuid = uuid.UUID(ticket_ref)
+            is_uuid_lookup = True
             query = query.where(or_(SupportTicket.id == val_uuid, SupportTicket.ticket_number == ticket_ref))
         except ValueError:
             query = query.where(SupportTicket.ticket_number == ticket_ref)
@@ -73,14 +98,27 @@ class SupportService:
                 detail="Support ticket not found",
             )
 
-        if user and user.role not in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN):
-            if ticket.user_id != user.id and ticket.email.lower() != user.email.lower():
+        is_staff = bool(user and user.role in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN))
+        if not is_staff:
+            if ticket.user_id is not None:
+                if not user:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Authentication required to access this ticket",
+                    )
+                if ticket.user_id != user.id and ticket.email.lower() != user.email.lower():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Unauthorized to access this ticket",
+                    )
+            elif user is None and is_uuid_lookup:
+                # Anonymous lookup requires exact ticket_number token rather than UUID enumeration
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Unauthorized to access this ticket",
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Ticket number required for anonymous tracking",
                 )
 
-        return ticket
+        return SupportService._serialize_for_caller(ticket, user)
 
     @staticmethod
     async def add_response(
@@ -147,6 +185,17 @@ class SupportService:
         if payload.priority:
             ticket.priority = payload.priority
         if payload.assigned_to:
+            staff_res = await db.execute(
+                select(User).where(
+                    User.id == payload.assigned_to,
+                    User.role.in_([UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]),
+                )
+            )
+            if not staff_res.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Assigned user must be an active Security Officer or Super Admin",
+                )
             ticket.assigned_to = payload.assigned_to
 
         await db.commit()
@@ -158,13 +207,21 @@ class SupportService:
         db: AsyncSession,
         user: User,
         status: str | None = None,
-    ) -> list[SupportTicket]:
-        """List tickets accessible to user."""
+    ) -> list[SupportTicketResponse]:
+        """List tickets accessible to user without exposing internal staff notes."""
         stmt = select(SupportTicket).order_by(SupportTicket.created_at.desc())
         if user.role not in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN):
             stmt = stmt.where(SupportTicket.user_id == user.id)
-        elif status:
-            stmt = stmt.where(SupportTicket.status == status)
+        if status:
+            try:
+                parsed_status = TicketStatus(status.lower())
+            except ValueError:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid ticket status '{status}'",
+                )
+            stmt = stmt.where(SupportTicket.status == parsed_status)
 
         res = await db.execute(stmt)
-        return list(res.scalars().all())
+        tickets = list(res.scalars().all())
+        return [SupportService._serialize_for_caller(t, user) for t in tickets]

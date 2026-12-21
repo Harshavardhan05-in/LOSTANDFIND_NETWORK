@@ -23,8 +23,8 @@ from app.models.claim import (
 )
 from app.models.match import AIMatch, MatchStatus
 from app.models.message import Conversation, ConversationStatus
-from app.models.report import Report, ReportStatus
-from app.models.user import User, UserRole
+from app.models.report import Report, ReportStatus, ReportType
+from app.models.user import SecurityOfficerProfile, User, UserRole
 from app.schemas.claim import ClaimCreate, ClaimEvidenceCreate, ClaimUpdate
 
 
@@ -47,6 +47,13 @@ class ClaimService:
         if not lost_report or not found_report:
             raise NotFoundError("Lost or found report not found.")
 
+        if lost_report.type != ReportType.LOST or found_report.type != ReportType.FOUND:
+            raise ValidationError("Claims must link a Lost report to a Found report.")
+
+        eligible_statuses = [ReportStatus.ACTIVE, ReportStatus.SUBMITTED]
+        if lost_report.status not in eligible_statuses or found_report.status not in eligible_statuses:
+            raise ValidationError("Both Lost and Found reports must be active to submit a claim.")
+
         # Claimant must be the owner of the lost report
         if lost_report.user_id != claimant_id:
             raise ForbiddenError("You can only submit claims for reports you submitted.")
@@ -54,6 +61,45 @@ class ClaimService:
         # Prevent claiming own found report
         if found_report.user_id == claimant_id:
             raise ValidationError("You cannot claim an item you reported finding.")
+
+        # Prevent duplicate active claim for the same report pair by this claimant
+        dup_claim_res = await self.db.execute(
+            select(Claim).where(
+                Claim.claimant_id == claimant_id,
+                Claim.lost_report_id == payload.lost_report_id,
+                Claim.found_report_id == payload.found_report_id,
+                Claim.status.notin_([ClaimStatus.REJECTED, ClaimStatus.CANCELLED]),
+            )
+        )
+        if dup_claim_res.scalars().first():
+            raise ValidationError("An active claim already exists for this report pair.")
+
+        # Validate match_id ownership/pairing if provided
+        match_obj = None
+        if payload.match_id:
+            match_stmt = select(AIMatch).where(AIMatch.id == payload.match_id)
+            match_res = await self.db.execute(match_stmt)
+            match_obj = match_res.scalar_one_or_none()
+            if not match_obj:
+                raise NotFoundError("Referenced match record not found.")
+            if (
+                match_obj.lost_report_id != payload.lost_report_id
+                or match_obj.found_report_id != payload.found_report_id
+            ):
+                raise ValidationError("Referenced match does not correspond to the submitted reports.")
+
+        # Validate verification answer question IDs belong to the found report
+        if payload.answers:
+            q_ids = {ans.question_id for ans in payload.answers}
+            q_res = await self.db.execute(
+                select(VerificationQuestion.id).where(
+                    VerificationQuestion.id.in_(q_ids),
+                    VerificationQuestion.found_report_id == payload.found_report_id,
+                )
+            )
+            valid_q_ids = set(q_res.scalars().all())
+            if valid_q_ids != q_ids:
+                raise ValidationError("One or more verification questions do not belong to the found report.")
 
         # Create Claim
         claim = Claim(
@@ -87,12 +133,8 @@ class ClaimService:
             self.db.add(ans_item)
 
         # Update Match status to CLAIMED if match_id was provided
-        if payload.match_id:
-            match_stmt = select(AIMatch).where(AIMatch.id == payload.match_id)
-            match_res = await self.db.execute(match_stmt)
-            match_obj = match_res.scalar_one_or_none()
-            if match_obj:
-                match_obj.status = MatchStatus.CLAIMED
+        if match_obj:
+            match_obj.status = MatchStatus.CLAIMED
 
         await self.db.commit()
         return await self.get_claim_by_id(claim.id, current_user_id=claimant_id, is_staff=False)
@@ -200,6 +242,31 @@ class ClaimService:
         if not claim:
             raise NotFoundError("Claim not found.")
 
+        if claim.status in (ClaimStatus.RESOLVED, ClaimStatus.CANCELLED):
+            raise ValidationError(f"Cannot review a claim that is already {claim.status.value}.")
+
+        if claim.status == ClaimStatus.APPROVED and payload.status in (
+            ClaimStatus.PENDING,
+            ClaimStatus.UNDER_REVIEW,
+            ClaimStatus.MORE_EVIDENCE_REQUIRED,
+        ):
+            raise ValidationError("Cannot revert an approved claim back to review status.")
+
+        if payload.status == ClaimStatus.APPROVED:
+            conflict_res = await self.db.execute(
+                select(Claim.id).where(
+                    Claim.id != claim.id,
+                    Claim.status.in_([ClaimStatus.APPROVED, ClaimStatus.RESOLVED]),
+                    or_(
+                        Claim.found_report_id == claim.found_report_id,
+                        Claim.lost_report_id == claim.lost_report_id,
+                    ),
+                )
+            )
+            if conflict_res.scalars().first():
+                raise ValidationError("Another claim for one of these reports is already approved or resolved.")
+
+        previous_officer_id = claim.assigned_officer_id
         claim.status = payload.status
         claim.reviewed_at = datetime.now(timezone.utc)
         claim.assigned_officer_id = officer.id
@@ -235,7 +302,35 @@ class ClaimService:
                     status=ConversationStatus.ACTIVE,
                 )
                 self.db.add(new_conv)
+        elif payload.status == ClaimStatus.REJECTED and claim.match_id:
+            m_res = await self.db.execute(select(AIMatch).where(AIMatch.id == claim.match_id))
+            m_obj = m_res.scalar_one_or_none()
+            if m_obj and m_obj.status == MatchStatus.CLAIMED:
+                m_obj.status = MatchStatus.PENDING
+
+        await self.db.flush()
+
+        for uid in {previous_officer_id, officer.id}:
+            if uid is None:
+                continue
+            prof_res = await self.db.execute(
+                select(SecurityOfficerProfile).where(SecurityOfficerProfile.user_id == uid)
+            )
+            off_prof = prof_res.scalar_one_or_none()
+            if off_prof:
+                active_cnt = await self.db.scalar(
+                    select(func.count(Claim.id)).where(
+                        Claim.assigned_officer_id == uid,
+                        Claim.status.in_(
+                            [
+                                ClaimStatus.PENDING,
+                                ClaimStatus.UNDER_REVIEW,
+                                ClaimStatus.MORE_EVIDENCE_REQUIRED,
+                            ]
+                        ),
+                    )
+                )
+                off_prof.current_active_cases = int(active_cnt or 0)
 
         await self.db.commit()
-        await self.db.refresh(claim)
-        return claim
+        return await self.get_claim_by_id(claim.id, current_user_id=officer.id, is_staff=True)

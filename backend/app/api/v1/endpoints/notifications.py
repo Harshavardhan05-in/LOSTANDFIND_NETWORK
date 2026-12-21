@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.exceptions import NotFoundError
 from app.models.user import User
 from app.schemas.common import MessageResponse, PaginatedResponse
 from app.schemas.notification import NotificationResponse
@@ -54,7 +55,9 @@ async def mark_notification_read(
 ):
     """Mark a specific notification as read."""
     service = NotificationService(db)
-    await service.mark_read(current_user.id, notification_id)
+    marked = await service.mark_read(current_user.id, notification_id)
+    if not marked:
+        raise NotFoundError("Notification not found.")
     return {"message": "Notification marked as read", "success": True}
 
 
