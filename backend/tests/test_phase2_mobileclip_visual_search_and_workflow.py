@@ -7,8 +7,9 @@ import asyncio
 from datetime import date
 from decimal import Decimal
 import io
+import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import MagicMock, AsyncMock, patch
 import uuid
 
 import numpy as np
@@ -624,3 +625,72 @@ async def test_photo_deletion_auth_status_guard_db_atomicity_and_handover_match_
     )
     await db_session.refresh(match_2)
     assert match_2.status == MatchStatus.EXPIRED
+
+
+@pytest.mark.asyncio
+async def test_mobileclip_inference_logging_validation_and_session_caching(caplog):
+    """Verify 512-dim finite normalized embeddings, concise INFO logging, session caching, and failure handling."""
+    VisualEmbeddingService.reset_session()
+    with Image.open(FIXTURES_DIR / "casio_0.jpg") as im_c0:
+        with caplog.at_level(logging.INFO, logger="app.services.visual_embedding_service"):
+            emb1 = VisualEmbeddingService.extract_visual_features(im_c0)
+            session_after_first = VisualEmbeddingService._session
+            emb2 = VisualEmbeddingService.extract_visual_features(im_c0)
+            session_after_second = VisualEmbeddingService._session
+
+    # 1. Session initialization happens once and is cached across inferences
+    assert session_after_first is not None
+    assert session_after_second is session_after_first
+    init_logs = [r for r in caplog.records if "Initialized MobileCLIP ONNX session" in r.message]
+    assert len(init_logs) == 1
+
+    # 2. 512-dim, finite, L2-normalized embedding
+    for emb in (emb1, emb2):
+        assert emb.shape == (512,)
+        assert np.all(np.isfinite(emb))
+        assert abs(float(np.linalg.norm(emb)) - 1.0) < 1e-5
+
+    # 3. Minimal INFO success log confirms model/version, dim=512, norm~1.0
+    success_logs = [r for r in caplog.records if "MobileCLIP inference completed" in r.message]
+    assert len(success_logs) == 2
+    msg = success_logs[0].message
+    assert settings.VISUAL_MODEL_NAME in msg
+    assert settings.AI_MODEL_VERSION in msg
+    assert "dim=512" in msg
+    assert "norm=1.000000" in msg
+    assert "casio_0.jpg" not in msg
+
+    # 4. Failure handling: non-finite ONNX output returns None via async wrapper and logs warning
+    bad_session = MagicMock()
+    bad_session.run.return_value = [np.full((1, 512), np.nan, dtype=np.float32)]
+    caplog.clear()
+    with patch.object(VisualEmbeddingService, "_get_session", return_value=(bad_session, "pixel_values")):
+        with caplog.at_level(logging.INFO, logger="app.services.visual_embedding_service"):
+            res_nan = await VisualEmbeddingService.extract_visual_features_async(_draw_watch_scene())
+    assert res_nan is None
+    assert any("MobileCLIP visual inference failed" in r.message for r in caplog.records)
+    assert not any("MobileCLIP inference completed" in r.message for r in caplog.records)
+
+    # 5. Failure handling: all-zero ONNX output raises synchronously and falls back to None asynchronously
+    zero_session = MagicMock()
+    zero_session.run.return_value = [np.zeros((1, 512), dtype=np.float32)]
+    caplog.clear()
+    with patch.object(VisualEmbeddingService, "_get_session", return_value=(zero_session, "pixel_values")):
+        with pytest.raises(RuntimeError, match="near-zero or invalid embedding norm"):
+            VisualEmbeddingService.extract_visual_features(_draw_watch_scene())
+        with caplog.at_level(logging.INFO, logger="app.services.visual_embedding_service"):
+            res_zero = await VisualEmbeddingService.extract_visual_features_async(_draw_watch_scene())
+    assert res_zero is None
+    assert any("MobileCLIP visual inference failed" in r.message for r in caplog.records)
+    assert not any("MobileCLIP inference completed" in r.message for r in caplog.records)
+
+    # 6. Failure handling: exception raised by session.run returns None cleanly
+    err_session = MagicMock()
+    err_session.run.side_effect = RuntimeError("mock ONNX runtime error")
+    caplog.clear()
+    with patch.object(VisualEmbeddingService, "_get_session", return_value=(err_session, "pixel_values")):
+        with caplog.at_level(logging.INFO, logger="app.services.visual_embedding_service"):
+            res_err = await VisualEmbeddingService.extract_visual_features_async(_draw_watch_scene())
+    assert res_err is None
+    assert any("MobileCLIP visual inference failed" in r.message for r in caplog.records)
+    assert not any("MobileCLIP inference completed" in r.message for r in caplog.records)

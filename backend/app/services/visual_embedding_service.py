@@ -252,9 +252,30 @@ class VisualEmbeddingService:
                 f"Unexpected visual embedding dim {emb.shape[0]} (expected {cls.EMBEDDING_DIM})"
             )
 
+        if not np.all(np.isfinite(emb)):
+            raise RuntimeError("MobileCLIP visual inference produced non-finite embedding values.")
+
         norm = float(np.linalg.norm(emb))
-        if norm > 0:
-            emb = (emb / norm).astype(np.float32)
+        if not np.isfinite(norm) or norm <= 1e-12:
+            raise RuntimeError(
+                f"MobileCLIP visual inference produced near-zero or invalid embedding norm ({norm})."
+            )
+
+        emb = (emb / norm).astype(np.float32)
+
+        final_norm = float(np.linalg.norm(emb))
+        if not np.all(np.isfinite(emb)) or not np.isfinite(final_norm) or abs(final_norm - 1.0) > 1e-4:
+            raise RuntimeError(
+                f"MobileCLIP visual inference produced invalid normalized embedding (norm={final_norm})."
+            )
+
+        logger.info(
+            "MobileCLIP inference completed (model=%s, version=%s, dim=%d, norm=%.6f)",
+            cls.MODEL_NAME,
+            settings.AI_MODEL_VERSION,
+            emb.shape[0],
+            final_norm,
+        )
         return emb
 
     @classmethod
