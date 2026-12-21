@@ -63,7 +63,11 @@ export const FinancePage: React.FC = () => {
             <Wallet className="w-5 h-5 text-[#E9C68A]" />
           </div>
           <h3 className="text-4xl font-serif font-black text-[#F4EAD8]">
-            ₹{stats.rewards_paid_total || '0.00'}
+            ₹
+            {payments
+              .filter((p) => p.status === 'authorized' || p.status === 'captured')
+              .reduce((sum, p) => sum + Number(p.amount || 0), 0)
+              .toFixed(2)}
           </h3>
           <p className="text-xs text-[#DCC5A3]/70">Locked in dual-party escrow contracts</p>
         </div>

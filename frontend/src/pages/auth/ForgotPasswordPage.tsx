@@ -22,7 +22,7 @@ export const ForgotPasswordPage: React.FC = () => {
       await authService.forgotPassword({ email });
       setSent(true);
     } catch (err: any) {
-      setError(err.response?.data?.message || 'Could not send reset instructions. Please check the address.');
+      setError(err.response?.data?.message || err.response?.data?.detail || 'Could not send reset instructions. Please check the address.');
     } finally {
       setLoading(false);
     }

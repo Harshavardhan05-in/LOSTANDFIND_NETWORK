@@ -27,7 +27,7 @@ export const ClaimManagementPage: React.FC = () => {
     fetchClaims();
   }, []);
 
-  const handleDecision = async (claimId: string, status: 'approved' | 'rejected' | 'disputed') => {
+  const handleDecision = async (claimId: string, status: 'approved' | 'rejected' | 'more_evidence_required') => {
     const reason = status === 'rejected' ? window.prompt('Reason for rejection:', 'Insufficient proof of ownership') : 'Super Admin verified';
     if (status === 'rejected' && reason === null) return;
 
@@ -63,7 +63,7 @@ export const ClaimManagementPage: React.FC = () => {
         </div>
 
         <Badge variant="forest" className="text-xs py-1.5 px-3">
-          {claims.filter(c => c.status === 'disputed').length} Contested Disputes Active
+          {claims.filter((c) => c.status === 'appealed' || c.status === 'more_evidence_required').length} Contested Disputes Active
         </Badge>
       </div>
 
@@ -94,7 +94,7 @@ export const ClaimManagementPage: React.FC = () => {
               >
                 <div className="space-y-2">
                   <div className="flex items-center gap-3">
-                    <Badge variant={c.status === 'approved' ? 'forest' : c.status === 'disputed' ? 'danger' : 'gold'} className="text-[10px] font-mono font-bold">
+                    <Badge variant={c.status === 'approved' ? 'forest' : c.status === 'rejected' || c.status === 'appealed' ? 'danger' : 'gold'} className="text-[10px] font-mono font-bold">
                       {c.status ? c.status.toUpperCase() : 'PENDING'}
                     </Badge>
                     <span className="text-xs text-[#E9C68A] font-mono">Claim ID: {c.id.slice(0, 8)}...</span>

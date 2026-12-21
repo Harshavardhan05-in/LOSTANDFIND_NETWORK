@@ -16,8 +16,9 @@ export const NotificationsPage: React.FC = () => {
       const data = await notificationService.list();
       const items = data.items || (Array.isArray(data) ? data : []);
       setNotifications(items);
-    } catch (err) {
+    } catch (err: any) {
       setNotifications([]);
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to load notifications.');
     } finally {
       setLoading(false);
     }
@@ -95,7 +96,7 @@ export const NotificationsPage: React.FC = () => {
           {notifications.map((n, idx) => {
             const surfaceClass = n.type === 'match_found'
               ? 'bg-[#512638] border-[#A77A67]/50'
-              : n.type === 'claim_approved'
+              : n.type === 'claim_updated'
               ? 'bg-[#29443B] border-[#E9C68A]/40'
               : 'bg-[#302333] border-[#9C5263]/50';
 

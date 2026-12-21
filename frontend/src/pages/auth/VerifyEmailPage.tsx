@@ -28,7 +28,7 @@ export const VerifyEmailPage: React.FC = () => {
         setSuccess(true);
       })
       .catch((err: any) => {
-        setError(err.response?.data?.message || 'Verification token is invalid, used, or expired.');
+        setError(err.response?.data?.message || err.response?.data?.detail || 'Verification token is invalid, used, or expired.');
       })
       .finally(() => {
         setLoading(false);

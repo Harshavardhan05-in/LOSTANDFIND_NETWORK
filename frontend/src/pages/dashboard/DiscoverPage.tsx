@@ -5,24 +5,68 @@ import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS } from '@/lib/constants';
 import { api } from '@/services/api';
+import { CategoryOption, reportService } from '@/services/report.service';
+import { resolveDiscoverCategoryFilter } from '@/lib/categoryFilter';
 import { Link } from 'react-router-dom';
+import toast from 'react-hot-toast';
 
 export const DiscoverPage: React.FC = () => {
   const [query, setQuery] = useState('');
   const [type, setType] = useState('all');
   const [category, setCategory] = useState('all');
+  const [categories, setCategories] = useState<CategoryOption[]>([]);
+  const [categoriesLoaded, setCategoriesLoaded] = useState(false);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('all');
   const [reports, setReports] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
+  useEffect(() => {
+    let active = true;
+    const loadCategories = async () => {
+      try {
+        const cats = await reportService.getCategories();
+        if (!active) return;
+        setCategories(cats);
+        setCategory((prev) => {
+          if (prev === 'all' || cats.length === 0) return prev;
+          const resolution = resolveDiscoverCategoryFilter(prev, cats, true);
+          return resolution.status === 'resolved' ? resolution.categoryId : prev;
+        });
+        setCategoriesLoaded(true);
+      } catch {
+        if (active) {
+          setCategoriesLoaded(true);
+        }
+      }
+    };
+    loadCategories();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const fetchReports = async () => {
+    const categoryResolution = resolveDiscoverCategoryFilter(category, categories, categoriesLoaded);
+    if (categoryResolution.status === 'waiting') {
+      return;
+    }
+    if (categoryResolution.status === 'unresolved') {
+      setReports([]);
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     try {
+      const categoryIdParam =
+        categoryResolution.status === 'resolved' ? categoryResolution.categoryId : undefined;
+
       const res = await api.get('/reports/', {
         params: {
           search: query || undefined,
           type: type !== 'all' ? type : undefined,
+          category_id: categoryIdParam,
           state: state !== 'all' ? state : undefined,
           district: district !== 'all' ? district : undefined,
           page_size: 30,
@@ -30,8 +74,9 @@ export const DiscoverPage: React.FC = () => {
       });
       const items = res.data.items || (Array.isArray(res.data) ? res.data : []);
       setReports(items);
-    } catch (err) {
+    } catch (err: any) {
       setReports([]);
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to load active listings.');
     } finally {
       setLoading(false);
     }
@@ -39,7 +84,7 @@ export const DiscoverPage: React.FC = () => {
 
   useEffect(() => {
     fetchReports();
-  }, [type, state, district]);
+  }, [type, state, district, category, categoriesLoaded, categories]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,7 +175,10 @@ export const DiscoverPage: React.FC = () => {
             onChange={(e) => setCategory(e.target.value)}
             options={[
               { value: 'all', label: 'All Categories' },
-              ...CATEGORIES.map((c) => ({ value: c.id, label: c.name })),
+              ...(categories.length > 0 ? categories : CATEGORIES).map((c) => ({
+                value: c.id,
+                label: c.name,
+              })),
             ]}
           />
         </div>
@@ -157,6 +205,7 @@ export const DiscoverPage: React.FC = () => {
                 onClick={() => {
                   setQuery('');
                   setType('all');
+                  setCategory('all');
                   setDistrict('all');
                   setState('all');
                 }}

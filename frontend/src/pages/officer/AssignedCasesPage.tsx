@@ -170,7 +170,18 @@ export const AssignedCasesPage: React.FC = () => {
               <div className="space-y-4 text-xs text-[#DCC5A3]/90 leading-relaxed">
                 <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-1">
                   <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Owner Clues / Characteristics</span>
-                  <p>{selectedCase.lost_report?.description || 'Registered with verified confidential identification parameters.'}</p>
+                  <p>
+                    {[
+                      selectedCase.lost_report?.private_details?.unique_marks,
+                      selectedCase.lost_report?.private_details?.hidden_characteristics,
+                      selectedCase.lost_report?.private_details?.contents_description,
+                      selectedCase.lost_report?.private_details?.confidential_clues,
+                    ]
+                      .filter(Boolean)
+                      .join(' • ') ||
+                      selectedCase.lost_report?.description ||
+                      'Registered with verified confidential identification parameters.'}
+                  </p>
                 </div>
 
                 <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-1">

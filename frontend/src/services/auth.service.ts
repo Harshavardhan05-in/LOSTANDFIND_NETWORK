@@ -28,8 +28,14 @@ export const authService = {
     return response.data;
   },
 
-  logout: async (): Promise<void> => {
-    await api.post('/auth/logout');
+  logout: async (accessToken?: string): Promise<void> => {
+    await api.post(
+      '/auth/logout',
+      undefined,
+      accessToken
+        ? { headers: { Authorization: `Bearer ${accessToken}` } }
+        : undefined
+    );
   },
 
   getCurrentUser: async (): Promise<User> => {

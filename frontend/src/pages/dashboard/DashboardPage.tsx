@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { api } from '@/services/api';
+import { walletService } from '@/services/wallet.service';
 
 export const DashboardPage: React.FC = () => {
   const { user } = useAuthStore();
@@ -31,18 +32,20 @@ export const DashboardPage: React.FC = () => {
     reputationScore: 100,
     walletBalance: 0,
   });
+  const [topMatch, setTopMatch] = useState<any | null>(null);
   const [recentReports, setRecentReports] = useState<any[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [, setLoading] = useState(false);
 
   useEffect(() => {
     // Fetch user dashboard telemetry
     const fetchDashboardData = async () => {
       setLoading(true);
       try {
-        const [reportsRes, matchesRes, claimsRes] = await Promise.allSettled([
-          api.get('/reports/my?page_size=5'),
+        const [reportsRes, matchesRes, claimsRes, walletRes] = await Promise.allSettled([
+          api.get('/reports/my?page_size=20'),
           api.get('/matches/my?page_size=5'),
-          api.get('/claims/my?page_size=5'),
+          api.get('/claims/my?page_size=20'),
+          walletService.getSummary(),
         ]);
 
         let actReports = 0;
@@ -51,34 +54,50 @@ export const DashboardPage: React.FC = () => {
         if (reportsRes.status === 'fulfilled' && reportsRes.value.data) {
           const items = reportsRes.value.data.items || reportsRes.value.data;
           if (Array.isArray(items)) {
-            actReports = items.filter((r: any) => r.status === 'active' || r.status === 'pending').length;
-            recCount = items.filter((r: any) => r.status === 'resolved' || r.status === 'claimed').length;
+            actReports = items.filter((r: any) => r.status === 'active' || r.status === 'submitted').length;
+            recCount = items.filter((r: any) => r.status === 'recovered' || r.status === 'returned').length;
             recReports = items.slice(0, 3);
           }
         }
 
         let matchCount = 0;
+        let firstMatch: any | null = null;
         if (matchesRes.status === 'fulfilled' && matchesRes.value.data) {
           const mItems = matchesRes.value.data.items || matchesRes.value.data;
-          if (Array.isArray(mItems)) matchCount = mItems.length;
+          if (Array.isArray(mItems)) {
+            matchCount = typeof matchesRes.value.data.total === 'number' ? matchesRes.value.data.total : mItems.length;
+            firstMatch = mItems[0] || null;
+          }
         }
 
         let claimCount = 0;
         if (claimsRes.status === 'fulfilled' && claimsRes.value.data) {
           const cItems = claimsRes.value.data.items || claimsRes.value.data;
           if (Array.isArray(cItems)) {
-            claimCount = cItems.filter((c: any) => c.status === 'pending' || c.status === 'in_review').length;
+            claimCount = cItems.filter(
+              (c: any) => c.status === 'pending' || c.status === 'under_review' || c.status === 'more_evidence_required'
+            ).length;
           }
         }
+
+        const liveWalletBalance =
+          walletRes.status === 'fulfilled' && walletRes.value
+            ? Number(walletRes.value.account?.balance ?? walletRes.value.balance ?? 0)
+            : 0;
+        const liveTrustScore =
+          walletRes.status === 'fulfilled' && walletRes.value?.trust_score !== undefined
+            ? Number(walletRes.value.trust_score)
+            : Number(user?.profile?.trust_score ?? 100);
 
         setStats({
           activeReports: actReports,
           aiMatches: matchCount,
           pendingClaims: claimCount,
           recoveredCount: recCount,
-          reputationScore: user?.profile?.trust_score ?? 100,
-          walletBalance: 0,
+          reputationScore: liveTrustScore,
+          walletBalance: liveWalletBalance,
         });
+        setTopMatch(firstMatch);
         setRecentReports(recReports);
       } catch (err) {
         // Fallback gracefully
@@ -206,18 +225,22 @@ export const DashboardPage: React.FC = () => {
               </Link>
             </div>
 
-            {stats.aiMatches > 0 ? (
+            {topMatch ? (
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-[#351C2B] border border-[#A77A67]/40 flex items-center justify-between">
                   <div className="flex items-center gap-4">
                     <div className="w-12 h-12 rounded-xl bg-[#24151D] flex items-center justify-center text-[#E9C68A] font-bold">
-                      92%
+                      {Math.round(Number(topMatch.overall_confidence || 0) * 100)}%
                     </div>
                     <div>
-                      <h4 className="font-semibold text-[#F4EAD8] text-sm">Apple AirPods Pro Gen 2 with Black Spigen Case</h4>
+                      <h4 className="font-semibold text-[#F4EAD8] text-sm">
+                        {topMatch.found_report?.item_name || topMatch.lost_report?.item_name || 'Potential Match Candidate'}
+                      </h4>
                       <p className="text-xs text-[#DCC5A3]/60 flex items-center gap-2 mt-0.5">
                         <MapPin className="w-3.5 h-3.5 text-[#E9C68A]" />
-                        <span>Secunderabad Railway Station, Hyderabad</span>
+                        <span>
+                          {topMatch.found_report?.landmark || topMatch.found_report?.district || topMatch.lost_report?.district || 'Regional Recovery Grid'}
+                        </span>
                       </p>
                     </div>
                   </div>
@@ -274,10 +297,10 @@ export const DashboardPage: React.FC = () => {
                       <Badge variant={report.type === 'lost' ? 'danger' : 'forest'} className="mb-1 text-[10px]">
                         {report.type?.toUpperCase()}
                       </Badge>
-                      <h4 className="font-semibold text-[#F4EAD8] text-sm">{report.title}</h4>
+                      <h4 className="font-semibold text-[#F4EAD8] text-sm">{report.item_name || report.title}</h4>
                       <p className="text-xs text-[#DCC5A3]/60 flex items-center gap-2 mt-0.5">
                         <MapPin className="w-3 h-3 text-[#E9C68A]" />
-                        <span>{report.location_district || 'Telangana'}</span>
+                        <span>{report.district || report.location_district || 'Telangana'}</span>
                       </p>
                     </div>
                     <Link to={`/dashboard/my-reports`}>

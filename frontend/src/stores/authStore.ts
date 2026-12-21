@@ -20,7 +20,7 @@ interface AuthState {
     phone?: string;
     password: string;
   }) => Promise<void>;
-  logout: () => void;
+  logout: (options?: { skipRemote?: boolean }) => void;
   initialize: () => Promise<void>;
   setUser: (user: User) => void;
   clearError: () => void;
@@ -46,24 +46,31 @@ export const useAuthStore = create<AuthState>()(
         try {
           set({ isLoading: true, error: null });
           const response = await authService.login({ email, password });
+          const fallbackUser: User = response.user || {
+            id: response.user_id,
+            email: response.email,
+            first_name: 'Member',
+            last_name: '',
+            role: response.role,
+            status: 'active',
+            email_verified: false,
+            phone_verified: false,
+            must_change_password: response.must_change_password,
+            created_at: new Date().toISOString(),
+          };
           set({
             token: response.access_token,
             refreshToken: response.refresh_token,
-            user: response.user || {
-              id: response.user_id,
-              email: response.email,
-              first_name: 'Member',
-              last_name: '',
-              role: response.role,
-              status: 'active',
-              email_verified: false,
-              phone_verified: false,
-              must_change_password: response.must_change_password,
-              created_at: new Date().toISOString(),
-            },
+            user: fallbackUser,
             isAuthenticated: true,
             isLoading: false,
           });
+          try {
+            const fullUser = await authService.getCurrentUser();
+            set({ user: fullUser });
+          } catch {
+            // Preserve fallback user fields if /users/me is temporarily unavailable
+          }
         } catch (error: unknown) {
           const message =
             error instanceof Error ? error.message : 'Login failed';
@@ -86,7 +93,11 @@ export const useAuthStore = create<AuthState>()(
         }
       },
 
-      logout: () => {
+      logout: (options?: { skipRemote?: boolean }) => {
+        const currentToken = get().token;
+        const skipRemote = Boolean(
+          options && typeof options === 'object' && 'skipRemote' in options && options.skipRemote === true
+        );
         set({
           user: null,
           token: null,
@@ -95,6 +106,9 @@ export const useAuthStore = create<AuthState>()(
           isLoading: false,
           error: null,
         });
+        if (!skipRemote && currentToken) {
+          authService.logout(currentToken).catch(() => {});
+        }
       },
 
       initialize: async () => {
@@ -107,7 +121,7 @@ export const useAuthStore = create<AuthState>()(
           const user = await authService.getCurrentUser();
           set({ user, isAuthenticated: true, isLoading: false });
         } catch {
-          get().logout();
+          get().logout({ skipRemote: true });
           set({ isLoading: false });
         }
       },

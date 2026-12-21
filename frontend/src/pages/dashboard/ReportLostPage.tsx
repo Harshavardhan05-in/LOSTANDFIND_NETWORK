@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Upload, MapPin, Calendar, Clock, Lock, Sparkles, ShieldAlert, ArrowRight, EyeOff } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
@@ -6,15 +6,20 @@ import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
 import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
-import { CATEGORIES, CATEGORY_UUID_MAP, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS } from '@/lib/constants';
-import { reportService } from '@/services/report.service';
+import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS } from '@/lib/constants';
+import { CategoryOption, reportService } from '@/services/report.service';
 import toast from 'react-hot-toast';
 
 export const ReportLostPage: React.FC = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
+  const [categories, setCategories] = useState<CategoryOption[]>([]);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
+
+  useEffect(() => {
+    reportService.getCategories().then(setCategories).catch(() => {});
+  }, []);
 
   const districts = state === 'Telangana' ? TELANGANA_DISTRICTS : AP_DISTRICTS;
 
@@ -38,7 +43,7 @@ export const ReportLostPage: React.FC = () => {
     e.preventDefault();
     setLoading(true);
     try {
-      const catUuid = CATEGORY_UUID_MAP[formData.category_id] || '00000000-0000-0000-0000-000000000001';
+      const catUuid = reportService.resolveCategoryUuid(formData.category_id, categories);
       await reportService.createReport({
         type: 'lost',
         category_id: catUuid,
@@ -62,7 +67,7 @@ export const ReportLostPage: React.FC = () => {
       toast.success('Lost item reported successfully! AI matching scan is running.');
       navigate('/dashboard/my-reports');
     } catch (err: any) {
-      toast.error(err.response?.data?.detail || err.message || 'Failed to submit report');
+      toast.error(err.response?.data?.message || err.response?.data?.detail || err.message || 'Failed to submit report');
     } finally {
       setLoading(false);
     }

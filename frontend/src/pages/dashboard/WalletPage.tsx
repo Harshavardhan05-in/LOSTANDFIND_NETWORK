@@ -32,7 +32,7 @@ export const WalletPage: React.FC = () => {
       if (sum.status === 'fulfilled') setSummary(sum.value);
       if (txns.status === 'fulfilled') setTransactions(Array.isArray(txns.value) ? txns.value : []);
     } catch (err) {
-      // defaults preserved
+      toast.error('Failed to load wallet summary.');
     } finally {
       setLoading(false);
     }
@@ -140,7 +140,7 @@ export const WalletPage: React.FC = () => {
               <Shield className="w-5 h-5 text-[#E9C68A]" />
             </div>
             <h3 className="text-3xl font-serif font-black text-[#F4EAD8]">
-              ₹{summary.balance || '0.00'}
+              ₹{summary.account?.balance ?? summary.balance ?? '0.00'}
             </h3>
             <p className="text-[11px] text-[#DCC5A3]/70">Locked until dual QR confirmation</p>
           </div>
@@ -163,7 +163,7 @@ export const WalletPage: React.FC = () => {
             </div>
             <div className="flex items-baseline gap-3">
               <h3 className="text-3xl font-serif font-black text-[#F4EAD8]">
-                {summary.total_earned || '0'} Credits
+                {summary.account?.total_earned ?? summary.total_earned ?? '0'} Credits
               </h3>
               <span className="text-xs text-[#E9C68A]">Earned through honest find reports and safe returns</span>
             </div>

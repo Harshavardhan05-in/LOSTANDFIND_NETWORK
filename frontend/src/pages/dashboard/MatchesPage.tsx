@@ -21,6 +21,7 @@ export const MatchesPage: React.FC = () => {
       setMatches(items);
     } catch (err: any) {
       setMatches([]);
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to load matches.');
     } finally {
       setLoading(false);
     }
@@ -178,25 +179,33 @@ export const MatchesPage: React.FC = () => {
                   <div className="p-3 rounded-xl bg-[#24151D]/40 border border-white/5">
                     <span className="text-[#DCC5A3]/60 block text-[10px] uppercase">CLIP Vision</span>
                     <span className="font-mono font-bold text-[#E9C68A]">
-                      {match.image_similarity ? `${Math.round(Number(match.image_similarity) * 100)}%` : '88%'}
+                      {match.image_similarity !== null && match.image_similarity !== undefined
+                        ? `${Math.round(Number(match.image_similarity) * 100)}%`
+                        : 'N/A'}
                     </span>
                   </div>
                   <div className="p-3 rounded-xl bg-[#24151D]/40 border border-white/5">
                     <span className="text-[#DCC5A3]/60 block text-[10px] uppercase">NLP Semantics</span>
                     <span className="font-mono font-bold text-[#E9C68A]">
-                      {match.text_similarity ? `${Math.round(Number(match.text_similarity) * 100)}%` : '85%'}
+                      {match.text_similarity !== null && match.text_similarity !== undefined
+                        ? `${Math.round(Number(match.text_similarity) * 100)}%`
+                        : 'N/A'}
                     </span>
                   </div>
                   <div className="p-3 rounded-xl bg-[#24151D]/40 border border-white/5">
                     <span className="text-[#DCC5A3]/60 block text-[10px] uppercase">Geo Corridor</span>
                     <span className="font-mono font-bold text-[#E9C68A]">
-                      {match.location_similarity ? `${Math.round(Number(match.location_similarity) * 100)}%` : '92%'}
+                      {match.location_similarity !== null && match.location_similarity !== undefined
+                        ? `${Math.round(Number(match.location_similarity) * 100)}%`
+                        : 'N/A'}
                     </span>
                   </div>
                   <div className="p-3 rounded-xl bg-[#24151D]/40 border border-white/5">
                     <span className="text-[#DCC5A3]/60 block text-[10px] uppercase">Temporal Window</span>
                     <span className="font-mono font-bold text-[#E9C68A]">
-                      {match.time_similarity ? `${Math.round(Number(match.time_similarity) * 100)}%` : '90%'}
+                      {match.time_similarity !== null && match.time_similarity !== undefined
+                        ? `${Math.round(Number(match.time_similarity) * 100)}%`
+                        : 'N/A'}
                     </span>
                   </div>
                 </div>

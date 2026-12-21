@@ -23,7 +23,14 @@ export const LoginPage: React.FC = () => {
 
     try {
       await login(email, password);
-      navigate('/dashboard');
+      const role = useAuthStore.getState().user?.role;
+      if (role === 'super_admin') {
+        navigate('/admin');
+      } else if (role === 'security_officer') {
+        navigate('/officer');
+      } else {
+        navigate('/dashboard');
+      }
     } catch (err: any) {
       setError(err.response?.data?.message || err.response?.data?.detail || 'Invalid email or password.');
     } finally {

@@ -99,7 +99,7 @@ export const OfficerDashboardPage: React.FC = () => {
             </div>
           </div>
           <h3 className="text-3xl font-serif font-black text-[#F4EAD8]">
-            {stats.active_assigned_claims || cases.length}
+            {stats.active_assigned_claims ?? cases.length}
           </h3>
           <p className="text-[11px] text-[#DCC5A3]/60 mt-1">Assigned to your queue</p>
         </div>
