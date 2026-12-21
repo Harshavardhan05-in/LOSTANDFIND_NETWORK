@@ -2,7 +2,15 @@
 Health check integration tests.
 """
 
+import io
+import logging
+import logging.config
+import sys
+
 import pytest
+import uvicorn.config
+
+from app.main import configure_app_logging
 
 
 @pytest.mark.asyncio
@@ -25,3 +33,36 @@ async def test_root_endpoint(client):
     data = response.json()
     assert data["name"] == "FindNest"
     assert "Lost something?" in data["tagline"]
+
+
+def test_app_logging_emits_info_to_stderr_without_duplication(caplog):
+    """Verify 'app' logger emits INFO+ messages once to stderr and preserves Uvicorn logging."""
+    app_logger = configure_app_logging()
+    # Repeated configuration calls must not attach duplicate handlers
+    configure_app_logging()
+
+    assert app_logger.level == logging.INFO
+    assert len(app_logger.handlers) == 1
+    handler = app_logger.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    assert handler.stream in (sys.stderr, sys.__stderr__)
+
+    # Simulate Uvicorn logging config without touching the 'app' logger
+    logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)
+    assert logging.getLogger("uvicorn.access").level == logging.INFO
+    assert logging.getLogger("uvicorn.error").level == logging.INFO
+
+    buf = io.StringIO()
+    old_stream = handler.setStream(buf)
+    try:
+        vis_logger = logging.getLogger("app.services.visual_embedding_service")
+        assert vis_logger.getEffectiveLevel() == logging.INFO
+        with caplog.at_level(logging.INFO, logger="app"):
+            vis_logger.info("Initialized MobileCLIP ONNX session (test)")
+    finally:
+        handler.setStream(old_stream)
+
+    output = buf.getvalue().strip().splitlines()
+    assert len(output) == 1
+    assert "[INFO] app.services.visual_embedding_service: Initialized MobileCLIP ONNX session (test)" in output[0]
+    assert sum(1 for r in caplog.records if "Initialized MobileCLIP ONNX session (test)" in r.message) == 1

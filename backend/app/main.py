@@ -4,6 +4,8 @@ FindNest API Main Application.
 Production-grade Lost & Found Recovery Network API service.
 """
 
+import logging
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +15,23 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.services.storage_service import StorageService
+
+
+def configure_app_logging() -> logging.Logger:
+    """Configure the 'app' parent logger to emit INFO+ records to stderr once."""
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if not app_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        app_logger.addHandler(handler)
+    return app_logger
+
+
+configure_app_logging()
 
 
 @asynccontextmanager
