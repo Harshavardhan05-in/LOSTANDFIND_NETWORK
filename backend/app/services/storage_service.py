@@ -44,6 +44,13 @@ class StorageService:
         return p
 
     @classmethod
+    def get_private_evidence_base_dir(cls) -> Path:
+        """Resolve isolated directory outside public static /uploads mount for private claim evidence."""
+        base = cls.get_upload_base_dir().resolve().parent / "private_evidence"
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    @classmethod
     def configure_cloudinary(cls) -> None:
         """Configure Cloudinary SDK using application settings.
 
@@ -308,3 +315,162 @@ class StorageService:
                 thumb_target.unlink()
         except Exception as e:
             logger.warning(f"Failed to delete local photo files for {file_path}: {e}")
+
+    @classmethod
+    def validate_private_evidence(
+        cls, file_bytes: bytes, original_filename: str
+    ) -> tuple[bytes, str, str, str]:
+        """Validate and sanitize private claim evidence (EXIF-stripped image or PDF document).
+
+        Returns:
+            (sanitized_bytes, ext, content_type, resource_type)
+        """
+        if not file_bytes:
+            raise ValidationError("Empty evidence file provided.")
+
+        if len(file_bytes) > cls.get_max_file_bytes():
+            raise ValidationError(
+                f"Evidence file exceeds maximum allowed size of {settings.MAX_FILE_SIZE_MB}MB."
+            )
+
+        lower_name = (original_filename or "").lower().strip()
+        if lower_name.endswith(".pdf") or file_bytes.startswith(b"%PDF-"):
+            if not file_bytes.startswith(b"%PDF-"):
+                raise ValidationError("Invalid PDF document header.")
+            return file_bytes, "pdf", "application/pdf", "raw"
+
+        clean_img, ext, content_type = cls.validate_and_sanitize_image(
+            file_bytes, original_filename
+        )
+        buf = io.BytesIO()
+        save_fmt = "JPEG" if ext == "jpg" else ext.upper()
+        clean_img.save(buf, format=save_fmt, quality=88)
+        return buf.getvalue(), ext, content_type, "image"
+
+    @classmethod
+    def save_private_evidence(
+        cls,
+        file_bytes: bytes,
+        original_filename: str,
+        claim_id: uuid.UUID,
+        evidence_id: uuid.UUID,
+    ) -> dict:
+        """Persist private ownership-verification evidence without making it publicly reachable."""
+        clean_bytes, ext, content_type, resource_type = cls.validate_private_evidence(
+            file_bytes, original_filename
+        )
+        backend = settings.STORAGE_BACKEND.lower().strip()
+        protected_api_url = f"/api/v1/claims/{claim_id}/evidence/{evidence_id}/file"
+
+        if backend == "cloudinary":
+            cls.configure_cloudinary()
+            try:
+                import cloudinary.uploader
+
+                delivery_type = "private" if resource_type == "raw" else "authenticated"
+                upload_kwargs: dict = {
+                    "folder": f"findnest/private_evidence/{claim_id}",
+                    "public_id": str(evidence_id),
+                    "overwrite": True,
+                    "resource_type": resource_type,
+                    "type": delivery_type,
+                    "access_mode": "authenticated",
+                }
+                if resource_type == "raw":
+                    upload_kwargs["format"] = ext
+
+                upload_result = cloudinary.uploader.upload(
+                    io.BytesIO(clean_bytes),
+                    **upload_kwargs,
+                )
+                public_id = upload_result.get(
+                    "public_id", f"findnest/private_evidence/{claim_id}/{evidence_id}"
+                )
+                return {
+                    "file_path": f"cloudinary:{resource_type}:{delivery_type}:{public_id}",
+                    "file_url": protected_api_url,
+                    "content_type": content_type,
+                    "file_size": len(clean_bytes),
+                }
+            except ConfigurationError:
+                raise
+            except Exception as e:
+                logger.error(f"Cloudinary private evidence upload failed: {e}", exc_info=True)
+                raise StorageError(f"Private evidence upload failed: {str(e)}")
+
+        elif backend == "local":
+            claim_dir = cls.get_private_evidence_base_dir() / str(claim_id)
+            claim_dir.mkdir(parents=True, exist_ok=True)
+            safe_basename = re.sub(r"[^a-zA-Z0-9_\-\.]", "_", original_filename or "evidence")
+            stored_filename = f"{evidence_id.hex}_{safe_basename[:40]}"
+            if not stored_filename.lower().endswith(f".{ext}"):
+                stored_filename = f"{stored_filename}.{ext}"
+            full_path = claim_dir / stored_filename
+            full_path.write_bytes(clean_bytes)
+            rel_path = f"{claim_id}/{stored_filename}"
+            return {
+                "file_path": rel_path,
+                "file_url": protected_api_url,
+                "content_type": content_type,
+                "file_size": len(clean_bytes),
+            }
+
+        raise ConfigurationError(
+            f"Unsupported STORAGE_BACKEND '{settings.STORAGE_BACKEND}'. Must be 'local' or 'cloudinary'."
+        )
+
+    @classmethod
+    def load_private_evidence_bytes(cls, file_path: str) -> tuple[bytes, str]:
+        """Load private evidence bytes from isolated local directory or authenticated Cloudinary."""
+        if not file_path:
+            raise ValidationError("Evidence record does not have an attached file.")
+
+        def _infer_mime(name: str) -> str:
+            low = name.lower()
+            if low.endswith(".png"):
+                return "image/png"
+            if low.endswith(".webp"):
+                return "image/webp"
+            if low.endswith(".pdf"):
+                return "application/pdf"
+            return "image/jpeg"
+
+        if file_path.startswith("cloudinary:"):
+            parts = file_path.split(":", 3)
+            if len(parts) != 4:
+                raise StorageError("Invalid Cloudinary private evidence reference.")
+            _, resource_type, delivery_type, public_id = parts
+            cls.configure_cloudinary()
+            import urllib.request
+            import cloudinary.utils
+
+            if resource_type == "raw":
+                signed_url = cloudinary.utils.private_download_url(
+                    public_id,
+                    "pdf",
+                    resource_type="raw",
+                    type=delivery_type,
+                )
+                media_type = "application/pdf"
+            else:
+                signed_url, _ = cloudinary.utils.cloudinary_url(
+                    public_id,
+                    resource_type=resource_type,
+                    type=delivery_type,
+                    sign_url=True,
+                    secure=True,
+                )
+                media_type = "image/jpeg"
+
+            with urllib.request.urlopen(signed_url, timeout=20) as resp:
+                data = resp.read()
+                content_type = resp.headers.get("Content-Type") or media_type
+                return data, content_type
+
+        base_dir = cls.get_private_evidence_base_dir().resolve()
+        full_path = (base_dir / file_path).resolve()
+        if not str(full_path).startswith(str(base_dir)):
+            raise ValidationError("Invalid private evidence path.")
+        if not full_path.exists() or not full_path.is_file():
+            raise StorageError("Private evidence file not found on storage.")
+        return full_path.read_bytes(), _infer_mime(full_path.name)

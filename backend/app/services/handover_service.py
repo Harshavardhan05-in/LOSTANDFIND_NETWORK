@@ -209,6 +209,19 @@ class HandoverService:
         if found_report and found_report.status == ReportStatus.ACTIVE:
             found_report.status = ReportStatus.RECOVERY_IN_PROGRESS
 
+        await db.flush()
+        from app.services.audit_service import AuditService
+
+        await AuditService.log_action(
+            db=db,
+            user_id=current_user.id,
+            action="handover_scheduled",
+            resource_type="handover",
+            resource_id=handover.id,
+            new_values={"claim_id": str(claim.id), "method": schedule_in.method.value},
+            commit=False,
+        )
+
         await db.commit()
         await db.refresh(handover)
         return handover
@@ -439,6 +452,25 @@ class HandoverService:
                 reason="Finder reputation reward for confirmed item return",
                 reference_type="handover_recovery",
                 reference_id=handover.id,
+                commit=False,
+            )
+
+            from app.services.audit_service import AuditService
+
+            await AuditService.log_action(
+                db=db,
+                user_id=current_user.id,
+                action="handover_completed",
+                resource_type="handover",
+                resource_id=handover.id,
+                old_values={"status": "in_progress"},
+                new_values={
+                    "status": HandoverStatus.COMPLETED.value,
+                    "claim_id": str(claim.id),
+                    "lost_report_id": str(claim.lost_report_id),
+                    "found_report_id": str(claim.found_report_id),
+                },
+                reason=payload.notes or "Handover confirmed and completed",
                 commit=False,
             )
         else:

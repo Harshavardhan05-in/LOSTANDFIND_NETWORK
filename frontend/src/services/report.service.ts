@@ -102,6 +102,11 @@ export const reportService = {
     return response.data;
   },
 
+  getReportContact: async (id: string): Promise<{ report_id: string; reporter_phone: string | null }> => {
+    const response = await api.get<{ report_id: string; reporter_phone: string | null }>(`/reports/${id}/contact`);
+    return response.data;
+  },
+
   cancelReport: async (id: string): Promise<{ message: string }> => {
     const response = await api.delete<{ message: string }>(`/reports/${id}`);
     return response.data;

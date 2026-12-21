@@ -7,10 +7,12 @@ Covers claim submission, review evidence, verification Q&A, and dispute transiti
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.claim import ClaimStatus
+from app.models.report import ReportStatus, ReportType
+from app.schemas.report import PrivateItemDetailResponse, ReportPhotoResponse
 
 
 class VerificationQuestionCreate(BaseModel):
@@ -93,6 +95,40 @@ class ClaimUpdate(BaseModel):
     is_suspicious: bool | None = None
 
 
+class ClaimReportSummary(BaseModel):
+    """Authorized report summary attached to a claim for verification review."""
+
+    id: uuid.UUID
+    type: ReportType
+    status: ReportStatus
+    item_name: str
+    brand: str | None = None
+    color: str | None = None
+    model_name: str | None = None
+    description: str
+    state: str
+    district: str
+    city: str | None = None
+    area: str | None = None
+    landmark: str | None = None
+    event_date: date
+    photographs: list[ReportPhotoResponse] = Field(default_factory=list)
+    private_details: PrivateItemDetailResponse | None = None
+    reporter_phone: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ReporterContactResponse(BaseModel):
+    """Found-reporter mobile number revealed strictly after Security Officer claim approval."""
+
+    claim_id: uuid.UUID
+    report_id: uuid.UUID
+    reporter_name: str
+    reporter_phone: str | None = None
+    approved_at: datetime | None = None
+
+
 class ClaimResponse(BaseModel):
     """Ownership claim details and verification progress."""
 
@@ -114,5 +150,8 @@ class ClaimResponse(BaseModel):
     handover_code: str | None = None
     evidence: list[ClaimEvidenceResponse] = []
     answers: list[VerificationAnswerResponse] = []
+    lost_report: ClaimReportSummary | None = None
+    found_report: ClaimReportSummary | None = None
+    reporter_contact: ReporterContactResponse | None = None
 
     model_config = ConfigDict(from_attributes=True)

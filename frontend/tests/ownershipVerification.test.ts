@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import test, { beforeEach } from 'node:test';
+
+const memoryStorage = new Map<string, string>();
+const storageStub = {
+  getItem: (k: string) => (memoryStorage.has(k) ? memoryStorage.get(k)! : null),
+  setItem: (k: string, v: string) => {
+    memoryStorage.set(k, String(v));
+  },
+  removeItem: (k: string) => {
+    memoryStorage.delete(k);
+  },
+  clear: () => {
+    memoryStorage.clear();
+  },
+};
+(globalThis as any).localStorage = storageStub;
+(globalThis as any).window = { localStorage: storageStub };
+
+const createdBlobUrls: string[] = [];
+(globalThis as any).URL = {
+  ...URL,
+  createObjectURL: () => {
+    const id = `blob:mock-${createdBlobUrls.length + 1}`;
+    createdBlobUrls.push(id);
+    return id;
+  },
+  revokeObjectURL: () => {},
+};
+
+const { api, MULTIPART_UPLOAD_TIMEOUT_MS } = await import('../src/services/api');
+const { useAuthStore } = await import('../src/stores/authStore');
+const { normalizeReporterPhone, validateReporterPhone } = await import('../src/lib/phoneValidation');
+const { reportService } = await import('../src/services/report.service');
+const {
+  claimService,
+  MAX_EVIDENCE_FILE_BYTES,
+  MAX_EVIDENCE_FILES_PER_SUBMIT,
+  validateEvidenceFiles,
+} = await import('../src/services/claim.service');
+
+function makeFile(name: string, size: number, type: string): File {
+  const bytes = new Uint8Array(Math.min(size, 32));
+  const blob = new Blob([bytes], { type });
+  const file = new File([blob], name, { type });
+  if (size !== bytes.length) {
+    Object.defineProperty(file, 'size', { value: size });
+  }
+  return file;
+}
+
+beforeEach(() => {
+  memoryStorage.clear();
+  createdBlobUrls.length = 0;
+  useAuthStore.setState({
+    user: { id: 'u-claimant', email: 'claimant@findnest.in', role: 'individual' } as any,
+    token: 'jwt-claimant-token',
+    refreshToken: null,
+    isAuthenticated: true,
+    isLoading: false,
+    error: null,
+  });
+});
+
+test('validateReporterPhone validates and normalizes Indian and E.164 numbers while rejecting invalid input', () => {
+  assert.equal(normalizeReporterPhone('9876543210'), '+919876543210');
+  assert.equal(normalizeReporterPhone('098765-43210'), '+919876543210');
+  assert.equal(normalizeReporterPhone('+91 91234 56789'), '+919123456789');
+  assert.equal(normalizeReporterPhone('+44 7911 123456'), '+447911123456');
+
+  const reqEmpty = validateReporterPhone('', { required: true });
+  assert.equal(reqEmpty.valid, false);
+  assert.match(reqEmpty.error || '', /required/i);
+
+  const invalid = validateReporterPhone('123-abc');
+  assert.equal(invalid.valid, false);
+  assert.match(invalid.error || '', /valid 10-digit Indian mobile number/i);
+
+  const ok = validateReporterPhone('+91 98765 43210', { required: true });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.normalized, '+919876543210');
+});
+
+test('validateEvidenceFiles allows JPG/PNG/WEBP/PDF <=5MB and rejects invalid types/oversized/>5 files', () => {
+  const valid = [
+    makeFile('invoice.pdf', 1024 * 120, 'application/pdf'),
+    makeFile('photo.jpg', 1024 * 250, 'image/jpeg'),
+  ];
+  assert.equal(validateEvidenceFiles(valid), null);
+
+  const badExt = [makeFile('payload.exe', 1024, 'application/octet-stream')];
+  assert.match(validateEvidenceFiles(badExt) || '', /Unsupported proof format/i);
+
+  const oversized = [makeFile('giant.pdf', MAX_EVIDENCE_FILE_BYTES + 1, 'application/pdf')];
+  assert.match(validateEvidenceFiles(oversized) || '', /exceeds the 5 MB/i);
+
+  const tooMany = Array.from({ length: MAX_EVIDENCE_FILES_PER_SUBMIT + 1 }, (_, i) =>
+    makeFile(`f${i}.png`, 512, 'image/png')
+  );
+  assert.match(validateEvidenceFiles(tooMany) || '', /at most 5/i);
+});
+
+test('claimService sends multipart evidence, normalizes private proof blob URLs, and fetches authorized reporter contact', async () => {
+  const requests: Array<{ method?: string; url?: string; timeout?: number; responseType?: string; isFormData: boolean }> = [];
+  api.defaults.adapter = async (config) => {
+    requests.push({
+      method: config.method,
+      url: config.url,
+      timeout: config.timeout,
+      responseType: config.responseType,
+      isFormData: typeof FormData !== 'undefined' && config.data instanceof FormData,
+    });
+
+    if (config.url === '/claims/submit-with-evidence') {
+      return {
+        status: 201,
+        statusText: 'Created',
+        headers: {},
+        config,
+        data: { id: 'claim-1', status: 'under_review', evidence: [], answers: [], is_suspicious: false, submitted_at: '2026-12-22T00:00:00Z' },
+      };
+    }
+    if (config.url === '/claims/claim-1/evidence') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { id: 'claim-1', status: 'under_review', evidence: [], answers: [], is_suspicious: false, submitted_at: '2026-12-22T00:00:00Z' },
+      };
+    }
+    if (config.url === '/claims/claim-1/evidence/ev-9/file') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: { 'content-type': 'application/pdf' },
+        config,
+        data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }),
+      };
+    }
+    if (config.url === '/claims/claim-1/reporter-contact') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { claim_id: 'claim-1', report_id: 'found-1', reporter_name: 'Karthik', reporter_phone: '+919988776655' },
+      };
+    }
+    if (config.url === '/reports/found-1/contact') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { report_id: 'found-1', reporter_phone: '+919988776655' },
+      };
+    }
+    throw new Error(`Unexpected API call: ${config.url}`);
+  };
+
+  const submitted = await claimService.submitClaimWithEvidence({
+    lost_report_id: 'lost-1',
+    found_report_id: 'found-1',
+    ownership_clues: 'Serial 12345 on bottom bezel',
+    files: [makeFile('receipt.pdf', 1024, 'application/pdf')],
+  });
+  assert.equal(submitted.id, 'claim-1');
+  assert.equal(requests[0].isFormData, true);
+  assert.equal(requests[0].timeout, MULTIPART_UPLOAD_TIMEOUT_MS);
+
+  const extra = await claimService.submitAdditionalEvidence('claim-1', {
+    evidence_type: 'supporting_document',
+    description: 'Metro pass invoice attached',
+    files: [makeFile('invoice.png', 2048, 'image/png')],
+  });
+  assert.equal(extra.status, 'under_review');
+  assert.equal(requests[1].url, '/claims/claim-1/evidence');
+
+  const blobRes = await claimService.fetchPrivateEvidenceBlobUrl('/api/v1/claims/claim-1/evidence/ev-9/file');
+  assert.equal(blobRes.objectUrl, 'blob:mock-1');
+  assert.equal(blobRes.contentType, 'application/pdf');
+  assert.equal(requests[2].url, '/claims/claim-1/evidence/ev-9/file');
+  assert.equal(requests[2].responseType, 'blob');
+
+  const contact = await claimService.getReporterContact('claim-1');
+  assert.equal(contact.reporter_phone, '+919988776655');
+
+  const reportContact = await reportService.getReportContact('found-1');
+  assert.equal(reportContact.reporter_phone, '+919988776655');
+});

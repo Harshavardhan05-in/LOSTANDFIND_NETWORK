@@ -4,15 +4,18 @@ FindNest API Main Application.
 Production-grade Lost & Found Recovery Network API service.
 """
 
+import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import inspect as sa_inspect, text
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.database import async_engine
 from app.core.exceptions import register_exception_handlers
 from app.services.storage_service import StorageService
 
@@ -34,10 +37,27 @@ def configure_app_logging() -> logging.Logger:
 configure_app_logging()
 
 
+async def _ensure_backward_compatible_schema() -> None:
+    """Ensure additive nullable columns exist if deployment starts without manual alembic upgrade."""
+    def _sync_check(conn) -> None:
+        inspector = sa_inspect(conn)
+        if "reports" not in inspector.get_table_names():
+            return
+        cols = {c["name"] for c in inspector.get_columns("reports")}
+        if "reporter_phone" not in cols:
+            conn.execute(text("ALTER TABLE reports ADD COLUMN reporter_phone VARCHAR(25)"))
+
+    async with async_engine.begin() as conn:
+        await conn.run_sync(_sync_check)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifespan events."""
-    # Startup: Initialize DB pools, verify connections
+    try:
+        await asyncio.wait_for(_ensure_backward_compatible_schema(), timeout=5.0)
+    except Exception as exc:
+        logging.getLogger("app").warning("Deferred schema compatibility check skipped: %s", exc)
     yield
     # Shutdown: Close DB connections, clean up resources
 

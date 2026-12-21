@@ -106,6 +106,7 @@ export interface UpdateReportRequest {
 }
 
 export interface ReportFilters {
+  type?: ReportType;
   report_type?: ReportType;
   category?: string;
   status?: ReportStatus;
@@ -118,6 +119,7 @@ export interface ReportFilters {
   sort_by?: 'created_at' | 'date_lost_found' | 'reward_amount';
   sort_order?: 'asc' | 'desc';
   page?: number;
+  page_size?: number;
   limit?: number;
 }
 

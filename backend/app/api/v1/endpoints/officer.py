@@ -19,10 +19,12 @@ from app.core.database import get_db
 from app.core.deps import require_role
 from app.core.exceptions import ValidationError
 from app.models.claim import Claim, ClaimStatus
+from app.models.report import Report
 from app.models.user import SecurityOfficerProfile, User, UserRole
 from app.schemas.admin import OfficerAssignmentResponse, OfficerDutyUpdate
 from app.schemas.claim import ClaimResponse
 from app.schemas.common import MessageResponse
+from app.services.claim_service import ClaimService
 from app.services.officer_service import OfficerService
 
 router = APIRouter()
@@ -77,13 +79,16 @@ async def list_assigned_cases(
     db: AsyncSession = Depends(get_db),
 ):
     """Retrieve claims assigned to the current officer or available for pickup."""
+    claim_service = ClaimService(db)
     stmt = (
         select(Claim)
         .options(
             selectinload(Claim.evidence),
             selectinload(Claim.answers),
-            selectinload(Claim.lost_report),
-            selectinload(Claim.found_report),
+            selectinload(Claim.lost_report).selectinload(Report.private_details),
+            selectinload(Claim.lost_report).selectinload(Report.photographs),
+            selectinload(Claim.found_report).selectinload(Report.photographs),
+            selectinload(Claim.found_report).selectinload(Report.user),
         )
         .order_by(Claim.created_at.desc())
     )
@@ -101,5 +106,6 @@ async def list_assigned_cases(
             raise ValidationError(f"Invalid claim status filter '{status_filter}'.")
         stmt = stmt.where(Claim.status == parsed_status)
 
-    res = await db.execute(stmt)
-    return list(res.scalars().all())
+    res = await db.execute(stmt.execution_options(populate_existing=True))
+    claims = list(res.scalars().all())
+    return [claim_service.serialize_claim(c, current_officer.id, is_staff=True) for c in claims]

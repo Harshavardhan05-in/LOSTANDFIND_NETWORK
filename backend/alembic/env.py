@@ -1,4 +1,5 @@
 import asyncio
+from configparser import ConfigParser
 from logging.config import fileConfig
 
 from alembic import context
@@ -13,9 +14,12 @@ from app.models import Base
 # access to the values within the .ini file in use.
 config = context.config
 
-# Interpret the config file for Python logging.
+# Interpret the config file for Python logging when sections exist.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    _ini_parser = ConfigParser()
+    _ini_parser.read(config.config_file_name)
+    if _ini_parser.has_section("formatters") and _ini_parser.has_section("handlers"):
+        fileConfig(config.config_file_name)
 
 # add your model's MetaData object here
 # for 'autogenerate' support

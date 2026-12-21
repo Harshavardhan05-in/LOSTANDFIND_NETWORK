@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { FileQuestion, PackageCheck, Plus, MapPin, Calendar, ArrowRight, Eye, Edit3, Trash2, CheckCircle2 } from 'lucide-react';
+import { FileQuestion, PackageCheck, MapPin, Calendar, ArrowRight, Edit3, Trash2, Phone } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
+import { Input } from '@/components/ui/Input';
 import { api } from '@/services/api';
 import { reportService } from '@/services/report.service';
+import { validateReporterPhone } from '@/lib/phoneValidation';
 import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
@@ -12,6 +14,9 @@ export const MyReportsPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'all' | 'lost' | 'found'>('all');
   const [reports, setReports] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [editingPhoneReportId, setEditingPhoneReportId] = useState<string | null>(null);
+  const [phoneDraft, setPhoneDraft] = useState('');
+  const [savingPhone, setSavingPhone] = useState(false);
 
   const fetchUserReports = async () => {
     setLoading(true);
@@ -52,6 +57,41 @@ export const MyReportsPage: React.FC = () => {
       toast.success('Photograph removed.');
     } catch (err: any) {
       toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to remove photograph.');
+    }
+  };
+
+  const handleOpenPhoneEditor = async (reportId: string) => {
+    if (editingPhoneReportId === reportId) {
+      setEditingPhoneReportId(null);
+      setPhoneDraft('');
+      return;
+    }
+    setEditingPhoneReportId(reportId);
+    setPhoneDraft('');
+    try {
+      const contact = await reportService.getReportContact(reportId);
+      setPhoneDraft(contact.reporter_phone || '');
+    } catch {
+      setPhoneDraft('');
+    }
+  };
+
+  const handleSavePhone = async (reportId: string) => {
+    const check = validateReporterPhone(phoneDraft, { required: true });
+    if (!check.valid || !check.normalized) {
+      toast.error(check.error || 'Enter a valid mobile number.');
+      return;
+    }
+    setSavingPhone(true);
+    try {
+      await reportService.updateReport(reportId, { reporter_phone: check.normalized });
+      toast.success('Private contact mobile number updated.');
+      setEditingPhoneReportId(null);
+      setPhoneDraft('');
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to update mobile number.');
+    } finally {
+      setSavingPhone(false);
     }
   };
 
@@ -225,7 +265,18 @@ export const MyReportsPage: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {report.type === 'found' && report.status === 'active' && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                        onClick={() => handleOpenPhoneEditor(report.id)}
+                      >
+                        <Phone className="w-3.5 h-3.5 mr-1" />
+                        <span>{editingPhoneReportId === report.id ? 'Close Contact' : 'Contact Number'}</span>
+                      </Button>
+                    )}
                     <Link to="/dashboard/matches">
                       <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
                         <span>Check AI Matches</span>
@@ -246,6 +297,30 @@ export const MyReportsPage: React.FC = () => {
                     )}
                   </div>
                 </div>
+
+                {editingPhoneReportId === report.id && (
+                  <div className="mt-4 pt-4 border-t border-white/10 flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                    <div className="flex-1">
+                      <Input
+                        label="Private Reporter Mobile Number (Shared only after Officer Approval)"
+                        type="tel"
+                        placeholder="+91 9876543210"
+                        value={phoneDraft}
+                        onChange={(e) => setPhoneDraft(e.target.value)}
+                      />
+                    </div>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isLoading={savingPhone}
+                      onClick={() => handleSavePhone(report.id)}
+                      className="text-xs font-bold shrink-0"
+                    >
+                      <Edit3 className="w-3.5 h-3.5 mr-1" />
+                      <span>Save Number</span>
+                    </Button>
+                  </div>
+                )}
               </div>
             );
           })

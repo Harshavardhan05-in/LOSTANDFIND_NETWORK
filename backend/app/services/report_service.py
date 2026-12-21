@@ -85,6 +85,7 @@ class ReportService:
             event_time=payload.event_time,
             reward_amount=payload.reward_amount if payload.type == ReportType.LOST else Decimal(0),
             reward_currency=payload.reward_currency,
+            reporter_phone=payload.reporter_phone if payload.type == ReportType.FOUND else None,
         )
         self.db.add(report)
         await self.db.flush()
@@ -266,6 +267,11 @@ class ReportService:
 
         # Apply updates
         update_data = payload.model_dump(exclude_unset=True)
+        if "reporter_phone" in update_data:
+            if report.type != ReportType.FOUND and update_data["reporter_phone"] is not None:
+                raise ValidationError("Reporter contact mobile number is only supported on FOUND reports.")
+            if report.type != ReportType.FOUND:
+                update_data.pop("reporter_phone", None)
         if "reward_amount" in update_data and update_data["reward_amount"] is not None:
             if update_data["reward_amount"] < 0:
                 raise ValidationError("Reward amount cannot be negative.")
@@ -278,6 +284,19 @@ class ReportService:
         await self.db.refresh(report)
         await self._trigger_matching_and_notifications(report.id, context="Post-update matching")
         return await self.get_report_by_id(report.id, current_user=user, internal=True)
+
+    async def get_report_contact(
+        self,
+        report_id: uuid.UUID,
+        current_user: User,
+    ) -> dict:
+        """Return a found report's private mobile number strictly to the report owner or staff."""
+        report = await self.get_report_by_id(report_id, current_user=current_user, internal=True)
+        is_owner = str(report.user_id) == str(current_user.id)
+        is_staff = current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+        if not (is_owner or is_staff):
+            raise ForbiddenError("You are not authorized to access this report's contact details.")
+        return {"report_id": report.id, "reporter_phone": report.reporter_phone}
 
     async def cancel_report(self, report_id: uuid.UUID, user: User) -> None:
         """Cancel an eligible report and clear pending match candidates."""

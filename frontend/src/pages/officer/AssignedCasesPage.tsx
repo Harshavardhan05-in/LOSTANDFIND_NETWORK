@@ -1,8 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldCheck, EyeOff, FileText, CheckCircle2, XCircle, AlertTriangle, ArrowRight, QrCode, Lock } from 'lucide-react';
+import { ShieldCheck, FileText, CheckCircle2, Lock, Eye, Phone } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { officerService } from '@/services/officer.service';
+import { claimService } from '@/services/claim.service';
+import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
 export const AssignedCasesPage: React.FC = () => {
@@ -18,8 +20,13 @@ export const AssignedCasesPage: React.FC = () => {
       const data = await officerService.getCases();
       const items = Array.isArray(data) ? data : [];
       setCases(items);
-      if (items.length > 0 && !selectedCase) {
-        setSelectedCase(items[0]);
+      if (items.length > 0) {
+        setSelectedCase((prev: any) => {
+          if (!prev) return items[0];
+          return items.find((item: any) => item.id === prev.id) || items[0];
+        });
+      } else {
+        setSelectedCase(null);
       }
     } catch (err: any) {
       toast.error('Failed to load assigned cases.');
@@ -31,6 +38,15 @@ export const AssignedCasesPage: React.FC = () => {
   useEffect(() => {
     fetchCases();
   }, []);
+
+  const handleOpenEvidenceFile = async (fileUrl: string) => {
+    try {
+      const { objectUrl } = await claimService.fetchPrivateEvidenceBlobUrl(fileUrl);
+      window.open(objectUrl, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || err?.message || 'Unable to open private proof document.');
+    }
+  };
 
   const handleDecision = async (status: 'approved' | 'rejected' | 'more_evidence_required') => {
     if (!selectedCase) return;
@@ -182,11 +198,58 @@ export const AssignedCasesPage: React.FC = () => {
                       selectedCase.lost_report?.description ||
                       'Registered with verified confidential identification parameters.'}
                   </p>
+                  {Array.isArray(selectedCase.lost_report?.photographs) && selectedCase.lost_report.photographs.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-2">
+                      {selectedCase.lost_report.photographs.map((photo: any) => {
+                        const src = resolveImageUrl(photo.thumbnail_url || photo.file_url);
+                        if (!src) return null;
+                        return (
+                          <img
+                            key={photo.id}
+                            src={src}
+                            alt="Lost reference"
+                            className="w-12 h-12 rounded-lg object-cover border border-[#E9C68A]/30"
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
-                <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Finder Custody Location</span>
-                  <p>{selectedCase.found_report?.landmark || selectedCase.found_report?.district || 'Transit Station Safe Spot'}</p>
+                <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-2">
+                  <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Finder Report & Custody Details</span>
+                  <p>
+                    {selectedCase.found_report?.description ||
+                      selectedCase.found_report?.landmark ||
+                      selectedCase.found_report?.district ||
+                      'Transit Station Safe Spot'}
+                  </p>
+                  <p className="text-[11px] text-[#DCC5A3]/75">
+                    Location: {selectedCase.found_report?.landmark || selectedCase.found_report?.area || 'Verified Post'},{' '}
+                    {selectedCase.found_report?.district || 'Hyderabad'}
+                  </p>
+                  {selectedCase.found_report?.reporter_phone && (
+                    <p className="text-[11px] text-[#E9C68A] font-mono flex items-center gap-1.5">
+                      <Phone className="w-3 h-3" />
+                      <span>Finder Private Mobile: {selectedCase.found_report.reporter_phone}</span>
+                    </p>
+                  )}
+                  {Array.isArray(selectedCase.found_report?.photographs) && selectedCase.found_report.photographs.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {selectedCase.found_report.photographs.map((photo: any) => {
+                        const src = resolveImageUrl(photo.thumbnail_url || photo.file_url);
+                        if (!src) return null;
+                        return (
+                          <img
+                            key={photo.id}
+                            src={src}
+                            alt="Found custody item"
+                            className="w-12 h-12 rounded-lg object-cover border border-[#E9C68A]/30"
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -217,9 +280,25 @@ export const AssignedCasesPage: React.FC = () => {
 
                 {selectedCase.evidence && selectedCase.evidence.length > 0 && (
                   selectedCase.evidence.map((ev: any, i: number) => (
-                    <div key={i} className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#A77A67]/30 space-y-1">
-                      <span className="text-[10px] uppercase font-bold text-[#E9C68A]">{ev.evidence_type} Proof</span>
-                      <p>{ev.description || 'Document provided'}</p>
+                    <div key={ev.id || i} className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#A77A67]/30 flex items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <span className="text-[10px] uppercase font-bold text-[#E9C68A]">
+                          {ev.evidence_type} Proof
+                          {ev.submitted_at ? ` • ${new Date(ev.submitted_at).toLocaleString()}` : ''}
+                        </span>
+                        <p>{ev.description || 'Document provided'}</p>
+                      </div>
+                      {ev.file_url && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleOpenEvidenceFile(ev.file_url)}
+                          className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-[11px] shrink-0"
+                        >
+                          <Eye className="w-3.5 h-3.5 mr-1" />
+                          <span>View Proof</span>
+                        </Button>
+                      )}
                     </div>
                   ))
                 )}

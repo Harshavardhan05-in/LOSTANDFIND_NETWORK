@@ -289,7 +289,13 @@ export const DiscoverPage: React.FC = () => {
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>Zero-Knowledge Protected</span>
                     </span>
-                    <Link to={item.type === 'found' ? `/dashboard/claims` : `/dashboard/matches`}>
+                    <Link
+                      to={
+                        item.type === 'found'
+                          ? `/dashboard/claims?found_report_id=${encodeURIComponent(item.id)}`
+                          : `/dashboard/matches`
+                      }
+                    >
                       <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
                         <span>{item.type === 'found' ? 'Claim Item' : 'Match Item'}</span>
                         <ArrowRight className="w-3.5 h-3.5" />

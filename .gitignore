@@ -59,6 +59,7 @@ models/cache/
 
 # ---------- Uploads & Media ----------
 uploads/
+private_evidence/
 media/
 static/generated/
 

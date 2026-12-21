@@ -7,12 +7,37 @@ photograph attachments, and filtered responses.
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import date, datetime, time
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.report import ReportStatus, ReportType
+
+
+def normalize_reporter_phone(raw: str | None) -> str | None:
+    """Validate and normalize Indian mobile numbers and extensible E.164 phone numbers."""
+    if raw is None:
+        return None
+    cleaned = re.sub(r"[\s\-\(\)]+", "", raw.strip())
+    if not cleaned:
+        return None
+
+    # Accept 10-digit Indian mobile starting with 6-9, optional 0 or +91/91 prefix
+    if re.fullmatch(r"0?[6-9]\d{9}", cleaned):
+        digits = cleaned[-10:]
+        return f"+91{digits}"
+    if re.fullmatch(r"(?:\+?91)[6-9]\d{9}", cleaned):
+        digits = cleaned[-10:]
+        return f"+91{digits}"
+    # Extensible international E.164 format (+<country><number>, 8..15 total digits)
+    if re.fullmatch(r"\+[1-9]\d{7,14}", cleaned):
+        return cleaned
+
+    raise ValueError(
+        "Please enter a valid 10-digit Indian mobile number (e.g. +91 9876543210) or international E.164 number."
+    )
 
 
 class ReportPhotoResponse(BaseModel):
@@ -69,7 +94,13 @@ class ReportCreate(BaseModel):
     event_time: time | None = None
     reward_amount: Decimal = Field(default=Decimal(0), ge=0)
     reward_currency: str = Field(default="INR")
+    reporter_phone: str | None = Field(default=None, max_length=25)
     private_details: PrivateItemDetailCreate | None = None
+
+    @field_validator("reporter_phone")
+    @classmethod
+    def validate_reporter_phone(cls, v: str | None) -> str | None:
+        return normalize_reporter_phone(v)
 
 
 class ReportUpdate(BaseModel):
@@ -89,6 +120,19 @@ class ReportUpdate(BaseModel):
     latitude: Decimal | None = None
     longitude: Decimal | None = None
     reward_amount: Decimal | None = None
+    reporter_phone: str | None = Field(default=None, max_length=25)
+
+    @field_validator("reporter_phone")
+    @classmethod
+    def validate_reporter_phone(cls, v: str | None) -> str | None:
+        return normalize_reporter_phone(v)
+
+
+class ReportContactResponse(BaseModel):
+    """Owner/staff-only response for viewing a found report's private contact number."""
+
+    report_id: uuid.UUID
+    reporter_phone: str | None = None
 
 
 class ReportResponse(BaseModel):

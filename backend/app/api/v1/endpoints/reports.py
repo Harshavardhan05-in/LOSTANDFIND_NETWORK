@@ -19,7 +19,7 @@ from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
 from app.models.report import ReportPhotograph, ReportStatus, ReportType
 from app.models.user import User, UserRole
 from app.schemas.common import MessageResponse, PaginatedResponse
-from app.schemas.report import ReportCreate, ReportResponse, ReportUpdate
+from app.schemas.report import ReportContactResponse, ReportCreate, ReportResponse, ReportUpdate
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
 
@@ -103,6 +103,17 @@ async def list_my_reports(
         "has_next": page < total_pages,
         "has_prev": page > 1,
     }
+
+
+@router.get("/{report_id}/contact", response_model=ReportContactResponse)
+async def get_report_contact(
+    report_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve private reporter contact number strictly for the report owner or authorized staff."""
+    service = ReportService(db)
+    return await service.get_report_contact(report_id, current_user)
 
 
 @router.get("/{report_id}", response_model=ReportResponse)

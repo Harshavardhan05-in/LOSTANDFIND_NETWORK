@@ -112,6 +112,9 @@ class Report(TimestampMixin, Base):
     reward_currency: Mapped[str] = mapped_column(
         String(10), default="INR", nullable=False
     )
+    reporter_phone: Mapped[str | None] = mapped_column(
+        String(25), nullable=True
+    )
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

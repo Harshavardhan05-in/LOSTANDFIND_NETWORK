@@ -8,6 +8,7 @@ import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { ImageUpload } from '@/components/ui/ImageUpload';
 import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, MAX_IMAGES_PER_REPORT, resolveImageUrl } from '@/lib/constants';
+import { validateReporterPhone } from '@/lib/phoneValidation';
 import { CategoryOption, PhotoUploadPartialError, reportService } from '@/services/report.service';
 import { ReportPhotograph } from '@/types/report.types';
 import toast from 'react-hot-toast';
@@ -20,6 +21,7 @@ export const ReportFoundPage: React.FC = () => {
   const [createdReportId, setCreatedReportId] = useState<string | null>(null);
   const [uploadedPhotographs, setUploadedPhotographs] = useState<ReportPhotograph[]>([]);
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
 
@@ -38,6 +40,7 @@ export const ReportFoundPage: React.FC = () => {
     city: '',
     area: '',
     landmark: '',
+    reporter_phone: '',
     event_date: new Date().toISOString().split('T')[0],
   });
 
@@ -69,6 +72,15 @@ export const ReportFoundPage: React.FC = () => {
         return;
       }
 
+      const phoneValidation = validateReporterPhone(formData.reporter_phone, { required: true });
+      if (!phoneValidation.valid || !phoneValidation.normalized) {
+        setPhoneError(phoneValidation.error);
+        toast.error(phoneValidation.error || 'Please enter a valid contact mobile number.');
+        setLoading(false);
+        return;
+      }
+      setPhoneError(null);
+
       const catUuid = reportService.resolveCategoryUuid(formData.category_id, categories);
       const created = await reportService.createReport(
         {
@@ -83,6 +95,7 @@ export const ReportFoundPage: React.FC = () => {
           city: formData.city || undefined,
           area: formData.area || undefined,
           landmark: formData.landmark || undefined,
+          reporter_phone: phoneValidation.normalized,
           event_date: formData.event_date,
         },
         photos
@@ -174,6 +187,20 @@ export const ReportFoundPage: React.FC = () => {
               placeholder="Describe where it was lying, general exterior condition, or generic accessories without disclosing secret contents..."
               value={formData.description}
               onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+            />
+
+            <Input
+              label="Reporter Contact Mobile Number *"
+              type="tel"
+              required
+              placeholder="e.g. +91 9876543210"
+              value={formData.reporter_phone}
+              error={phoneError || undefined}
+              helperText="Kept strictly private — revealed only to Security Officers and the verified rightful owner after claim approval."
+              onChange={(e) => {
+                setFormData({ ...formData, reporter_phone: e.target.value });
+                if (phoneError) setPhoneError(null);
+              }}
             />
           </div>
         </div>

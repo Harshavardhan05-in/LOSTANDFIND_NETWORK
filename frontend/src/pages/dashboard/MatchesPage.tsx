@@ -144,7 +144,9 @@ export const MatchesPage: React.FC = () => {
                       <XCircle className="w-3.5 h-3.5 mr-1" />
                       <span>Dismiss</span>
                     </Button>
-                    <Link to={`/dashboard/claims`}>
+                    <Link
+                      to={`/dashboard/claims?lost_report_id=${encodeURIComponent(match.lost_report_id)}&found_report_id=${encodeURIComponent(match.found_report_id)}&match_id=${encodeURIComponent(match.id)}`}
+                    >
                       <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
                         <span>Submit Ownership Claim</span>
                         <ArrowRight className="w-3.5 h-3.5" />
