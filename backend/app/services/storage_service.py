@@ -469,7 +469,7 @@ class StorageService:
 
         base_dir = cls.get_private_evidence_base_dir().resolve()
         full_path = (base_dir / file_path).resolve()
-        if not str(full_path).startswith(str(base_dir)):
+        if not full_path.is_relative_to(base_dir):
             raise ValidationError("Invalid private evidence path.")
         if not full_path.exists() or not full_path.is_file():
             raise StorageError("Private evidence file not found on storage.")

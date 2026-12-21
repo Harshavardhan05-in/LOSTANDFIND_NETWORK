@@ -121,6 +121,7 @@ class ReportUpdate(BaseModel):
     longitude: Decimal | None = None
     reward_amount: Decimal | None = None
     reporter_phone: str | None = Field(default=None, max_length=25)
+    private_details: PrivateItemDetailCreate | None = None
 
     @field_validator("reporter_phone")
     @classmethod

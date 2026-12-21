@@ -110,6 +110,7 @@ async def list_user_claims(
         page=page,
         page_size=size,
         is_staff=is_staff,
+        user_role=current_user.role,
     )
     total_pages = math.ceil(total / size) if total > 0 else 0
     return {
@@ -132,7 +133,12 @@ async def get_claim(
     """Retrieve claim details with verification questions, evidence, and status."""
     service = ClaimService(db)
     is_staff = current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
-    return await service.get_claim_by_id(claim_id, current_user.id, is_staff=is_staff)
+    return await service.get_claim_by_id(
+        claim_id,
+        current_user.id,
+        is_staff=is_staff,
+        user_role=current_user.role,
+    )
 
 
 @router.patch("/{claim_id}/review", response_model=ClaimResponse)

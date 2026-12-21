@@ -87,6 +87,7 @@ async def list_assigned_cases(
             selectinload(Claim.answers),
             selectinload(Claim.lost_report).selectinload(Report.private_details),
             selectinload(Claim.lost_report).selectinload(Report.photographs),
+            selectinload(Claim.found_report).selectinload(Report.private_details),
             selectinload(Claim.found_report).selectinload(Report.photographs),
             selectinload(Claim.found_report).selectinload(Report.user),
         )
@@ -108,4 +109,13 @@ async def list_assigned_cases(
 
     res = await db.execute(stmt.execution_options(populate_existing=True))
     claims = list(res.scalars().all())
-    return [claim_service.serialize_claim(c, current_officer.id, is_staff=True) for c in claims]
+    return [
+        claim_service.serialize_claim(
+            c,
+            current_officer.id,
+            is_staff=claim_service._is_authorized_reviewer(
+                c, current_officer.id, current_officer.role
+            ),
+        )
+        for c in claims
+    ]

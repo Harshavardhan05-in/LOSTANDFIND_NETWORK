@@ -18,20 +18,26 @@ const storageStub = {
 (globalThis as any).window = { localStorage: storageStub };
 
 const createdBlobUrls: string[] = [];
-(globalThis as any).URL = {
-  ...URL,
-  createObjectURL: () => {
+Object.defineProperty(globalThis.URL, 'createObjectURL', {
+  configurable: true,
+  writable: true,
+  value: () => {
     const id = `blob:mock-${createdBlobUrls.length + 1}`;
     createdBlobUrls.push(id);
     return id;
   },
-  revokeObjectURL: () => {},
-};
+});
+Object.defineProperty(globalThis.URL, 'revokeObjectURL', {
+  configurable: true,
+  writable: true,
+  value: () => {},
+});
 
 const { api, MULTIPART_UPLOAD_TIMEOUT_MS } = await import('../src/services/api');
 const { useAuthStore } = await import('../src/stores/authStore');
 const { normalizeReporterPhone, validateReporterPhone } = await import('../src/lib/phoneValidation');
 const { reportService } = await import('../src/services/report.service');
+const { officerService } = await import('../src/services/officer.service');
 const {
   claimService,
   MAX_EVIDENCE_FILE_BYTES,
@@ -188,4 +194,73 @@ test('claimService sends multipart evidence, normalizes private proof blob URLs,
 
   const reportContact = await reportService.getReportContact('found-1');
   assert.equal(reportContact.reporter_phone, '+919988776655');
+});
+
+test('reportService sends private_details on found report create/update and officerService receives both sides', async () => {
+  const sentPayloads: Array<{ method?: string; url?: string; data?: any }> = [];
+  api.defaults.adapter = async (config) => {
+    sentPayloads.push({
+      method: config.method,
+      url: config.url,
+      data: typeof config.data === 'string' ? JSON.parse(config.data) : config.data,
+    });
+    if (config.url === '/reports/' && config.method === 'post') {
+      return {
+        status: 201,
+        statusText: 'Created',
+        headers: {},
+        config,
+        data: { id: 'found-2', type: 'found', private_details: config.data ? JSON.parse(config.data).private_details : null },
+      };
+    }
+    if (config.url === '/reports/found-2' && config.method === 'patch') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: { id: 'found-2', type: 'found', private_details: JSON.parse(config.data).private_details },
+      };
+    }
+    if (config.url === '/officer/cases' && config.method === 'get') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: [
+          {
+            id: 'claim-2',
+            found_report: { private_details: { unique_marks: 'Engraved K.R.' } },
+            lost_report: { private_details: { unique_marks: 'Scratch near clasp' } },
+            answers: [{ id: 'a1', answer_text: 'Engraved K.R. inside flap' }],
+            evidence: [],
+          },
+        ],
+      };
+    }
+    throw new Error(`Unexpected API call: ${config.method} ${config.url}`);
+  };
+
+  const created: any = await reportService.createReport({
+    type: 'found',
+    category_id: 'cat-1',
+    item_name: 'Leather Wallet',
+    description: 'Found brown wallet near desk',
+    state: 'Telangana',
+    district: 'Hyderabad',
+    event_date: '2026-12-22',
+    private_details: { unique_marks: 'Engraved K.R.', contents_description: 'Metro card' },
+  });
+  assert.equal(created.private_details.unique_marks, 'Engraved K.R.');
+  assert.equal(sentPayloads[0].data.private_details.contents_description, 'Metro card');
+
+  const updated: any = await reportService.updateReport('found-2', {
+    private_details: { confidential_clues: 'Blue pen mark inside pocket' },
+  });
+  assert.equal(updated.private_details.confidential_clues, 'Blue pen mark inside pocket');
+
+  const cases = await officerService.getCases();
+  assert.equal(cases[0].found_report.private_details.unique_marks, 'Engraved K.R.');
+  assert.equal(cases[0].answers[0].answer_text, 'Engraved K.R. inside flap');
 });

@@ -160,6 +160,24 @@ class OfficerService:
                 detail=f"Cannot assign claim in {claim.status.value} status",
             )
 
+        lost_report = (
+            await db.execute(select(Report).where(Report.id == claim.lost_report_id))
+        ).scalar_one_or_none()
+        found_report = (
+            await db.execute(select(Report).where(Report.id == claim.found_report_id))
+        ).scalar_one_or_none()
+
+        is_assigner_conflicted = (
+            str(claim.claimant_id) == str(assigner.id)
+            or (lost_report and str(lost_report.user_id) == str(assigner.id))
+            or (found_report and str(found_report.user_id) == str(assigner.id))
+        )
+        if is_assigner_conflicted and assigner.role != UserRole.SUPER_ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You cannot assign or reassign a claim involving your own report or claim.",
+            )
+
         if (
             claim.assigned_officer_id is not None
             and claim.assigned_officer_id != assigner.id
@@ -179,6 +197,17 @@ class OfficerService:
             raise HTTPException(
                 status_code=422,
                 detail="Target assignee must be an accredited Security Officer or Super Admin",
+            )
+
+        is_target_conflicted = (
+            str(claim.claimant_id) == str(officer_id)
+            or (lost_report and str(lost_report.user_id) == str(officer_id))
+            or (found_report and str(found_report.user_id) == str(officer_id))
+        )
+        if is_target_conflicted:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot assign a claim to its claimant or associated report owner.",
             )
 
         previous_officer_id = claim.assigned_officer_id

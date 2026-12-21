@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { FileQuestion, PackageCheck, MapPin, Calendar, ArrowRight, Edit3, Trash2, Phone } from 'lucide-react';
+import { FileQuestion, PackageCheck, MapPin, Calendar, ArrowRight, Edit3, Trash2, Phone, Lock } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Input } from '@/components/ui/Input';
+import { Textarea } from '@/components/ui/Textarea';
 import { api } from '@/services/api';
 import { reportService } from '@/services/report.service';
 import { validateReporterPhone } from '@/lib/phoneValidation';
@@ -17,6 +18,14 @@ export const MyReportsPage: React.FC = () => {
   const [editingPhoneReportId, setEditingPhoneReportId] = useState<string | null>(null);
   const [phoneDraft, setPhoneDraft] = useState('');
   const [savingPhone, setSavingPhone] = useState(false);
+  const [editingPrivateReportId, setEditingPrivateReportId] = useState<string | null>(null);
+  const [privateDraft, setPrivateDraft] = useState({
+    unique_marks: '',
+    hidden_characteristics: '',
+    contents_description: '',
+    confidential_clues: '',
+  });
+  const [savingPrivate, setSavingPrivate] = useState(false);
 
   const fetchUserReports = async () => {
     setLoading(true);
@@ -92,6 +101,52 @@ export const MyReportsPage: React.FC = () => {
       toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to update mobile number.');
     } finally {
       setSavingPhone(false);
+    }
+  };
+
+  const handleOpenPrivateEditor = async (reportId: string) => {
+    if (editingPrivateReportId === reportId) {
+      setEditingPrivateReportId(null);
+      return;
+    }
+    setEditingPrivateReportId(reportId);
+    setPrivateDraft({
+      unique_marks: '',
+      hidden_characteristics: '',
+      contents_description: '',
+      confidential_clues: '',
+    });
+    try {
+      const detail: any = await reportService.getReportById(reportId);
+      const pd = detail?.private_details || {};
+      setPrivateDraft({
+        unique_marks: pd.unique_marks || '',
+        hidden_characteristics: pd.hidden_characteristics || '',
+        contents_description: pd.contents_description || '',
+        confidential_clues: pd.confidential_clues || '',
+      });
+    } catch {
+      toast.error('Unable to load private verification details.');
+    }
+  };
+
+  const handleSavePrivateDetails = async (reportId: string) => {
+    setSavingPrivate(true);
+    try {
+      await reportService.updateReport(reportId, {
+        private_details: {
+          unique_marks: privateDraft.unique_marks.trim() || null,
+          hidden_characteristics: privateDraft.hidden_characteristics.trim() || null,
+          contents_description: privateDraft.contents_description.trim() || null,
+          confidential_clues: privateDraft.confidential_clues.trim() || null,
+        },
+      });
+      toast.success('Private verification details updated securely.');
+      setEditingPrivateReportId(null);
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to update private details.');
+    } finally {
+      setSavingPrivate(false);
     }
   };
 
@@ -267,15 +322,26 @@ export const MyReportsPage: React.FC = () => {
 
                   <div className="flex flex-wrap items-center gap-3">
                     {report.type === 'found' && report.status === 'active' && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
-                        onClick={() => handleOpenPhoneEditor(report.id)}
-                      >
-                        <Phone className="w-3.5 h-3.5 mr-1" />
-                        <span>{editingPhoneReportId === report.id ? 'Close Contact' : 'Contact Number'}</span>
-                      </Button>
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                          onClick={() => handleOpenPhoneEditor(report.id)}
+                        >
+                          <Phone className="w-3.5 h-3.5 mr-1" />
+                          <span>{editingPhoneReportId === report.id ? 'Close Contact' : 'Contact Number'}</span>
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                          onClick={() => handleOpenPrivateEditor(report.id)}
+                        >
+                          <Lock className="w-3.5 h-3.5 mr-1" />
+                          <span>{editingPrivateReportId === report.id ? 'Close Details' : 'Hidden Details'}</span>
+                        </Button>
+                      </>
                     )}
                     <Link to="/dashboard/matches">
                       <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
@@ -319,6 +385,50 @@ export const MyReportsPage: React.FC = () => {
                       <Edit3 className="w-3.5 h-3.5 mr-1" />
                       <span>Save Number</span>
                     </Button>
+                  </div>
+                )}
+
+                {editingPrivateReportId === report.id && (
+                  <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
+                    <p className="text-[11px] text-[#E9C68A] font-medium">
+                      Private Found-Item Verification Details (Visible only to you and authorized reviewing officers)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <Input
+                        label="Unique Marks / Scratches"
+                        value={privateDraft.unique_marks}
+                        onChange={(e) => setPrivateDraft({ ...privateDraft, unique_marks: e.target.value })}
+                      />
+                      <Input
+                        label="Hidden Characteristics"
+                        value={privateDraft.hidden_characteristics}
+                        onChange={(e) => setPrivateDraft({ ...privateDraft, hidden_characteristics: e.target.value })}
+                      />
+                      <Textarea
+                        label="Internal Contents"
+                        rows={2}
+                        value={privateDraft.contents_description}
+                        onChange={(e) => setPrivateDraft({ ...privateDraft, contents_description: e.target.value })}
+                      />
+                      <Textarea
+                        label="Additional Confidential Clues"
+                        rows={2}
+                        value={privateDraft.confidential_clues}
+                        onChange={(e) => setPrivateDraft({ ...privateDraft, confidential_clues: e.target.value })}
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        isLoading={savingPrivate}
+                        onClick={() => handleSavePrivateDetails(report.id)}
+                        className="text-xs font-bold"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 mr-1" />
+                        <span>Save Hidden Details</span>
+                      </Button>
+                    </div>
                   </div>
                 )}
               </div>

@@ -55,6 +55,10 @@ export const AssignedCasesPage: React.FC = () => {
     if (status === 'rejected') {
       reason = window.prompt('Specify reason for rejecting this claim:', 'Discrepancy in item description');
       if (reason === null) return;
+      if (!reason.trim()) {
+        toast.error('Please provide a reason when rejecting a claim.');
+        return;
+      }
     } else if (status === 'more_evidence_required') {
       reason = window.prompt('Specify what additional proof is required from claimant:', 'Please upload purchase invoice or serial number photo');
       if (reason === null) return;
@@ -63,8 +67,8 @@ export const AssignedCasesPage: React.FC = () => {
     try {
       const updated = await officerService.reviewClaim(selectedCase.id, {
         status,
-        officer_notes: reason || 'Verified by station officer',
-        rejection_reason: status === 'rejected' ? (reason || 'Discrepancy') : undefined,
+        officer_notes: reason?.trim() || 'Verified by station officer',
+        rejection_reason: status === 'rejected' ? reason!.trim() : undefined,
       });
 
       const code = updated.handover_code || `FN-${selectedCase.id.slice(0, 4).toUpperCase()}`;
@@ -173,46 +177,40 @@ export const AssignedCasesPage: React.FC = () => {
           {/* Side-by-Side Comparison Columns (Reference 2 Coloured Cards) */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             
-            {/* Left Card: Challenge Clues & Details (Plum Surface) */}
+            {/* Left Card: Section A - Original Found Item Details (Plum Surface) */}
             <div className="rounded-3xl bg-[#302333] border-2 border-[#9C5263]/60 p-6 sm:p-8 shadow-2xl space-y-5">
               <div className="flex items-center justify-between border-b border-[#9C5263]/40 pb-4">
                 <div className="flex items-center gap-2">
                   <Lock className="w-4 h-4 text-[#E9C68A]" />
-                  <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">Confidential Clues</h4>
+                  <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">Section A – Original Found Item Details</h4>
                 </div>
-                <Badge variant="rosewood" className="text-[10px]">Zero-Knowledge Baseline</Badge>
+                <Badge variant="rosewood" className="text-[10px]">Finder Private Record</Badge>
               </div>
 
               <div className="space-y-4 text-xs text-[#DCC5A3]/90 leading-relaxed">
-                <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Owner Clues / Characteristics</span>
-                  <p>
-                    {[
-                      selectedCase.lost_report?.private_details?.unique_marks,
-                      selectedCase.lost_report?.private_details?.hidden_characteristics,
-                      selectedCase.lost_report?.private_details?.contents_description,
-                      selectedCase.lost_report?.private_details?.confidential_clues,
-                    ]
-                      .filter(Boolean)
-                      .join(' • ') ||
-                      selectedCase.lost_report?.description ||
-                      'Registered with verified confidential identification parameters.'}
-                  </p>
-                  {Array.isArray(selectedCase.lost_report?.photographs) && selectedCase.lost_report.photographs.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pt-2">
-                      {selectedCase.lost_report.photographs.map((photo: any) => {
-                        const src = resolveImageUrl(photo.thumbnail_url || photo.file_url);
-                        if (!src) return null;
-                        return (
-                          <img
-                            key={photo.id}
-                            src={src}
-                            alt="Lost reference"
-                            className="w-12 h-12 rounded-lg object-cover border border-[#E9C68A]/30"
-                          />
-                        );
-                      })}
+                <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#E9C68A]/30 space-y-2">
+                  <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Found Item Owner&apos;s Hidden Details</span>
+                  {selectedCase.found_report?.private_details &&
+                  (selectedCase.found_report.private_details.unique_marks ||
+                    selectedCase.found_report.private_details.hidden_characteristics ||
+                    selectedCase.found_report.private_details.contents_description ||
+                    selectedCase.found_report.private_details.confidential_clues) ? (
+                    <div className="space-y-1.5 text-[11px]">
+                      {selectedCase.found_report.private_details.unique_marks && (
+                        <p><strong className="text-[#F4EAD8]">Unique Marks:</strong> {selectedCase.found_report.private_details.unique_marks}</p>
+                      )}
+                      {selectedCase.found_report.private_details.hidden_characteristics && (
+                        <p><strong className="text-[#F4EAD8]">Hidden Characteristics:</strong> {selectedCase.found_report.private_details.hidden_characteristics}</p>
+                      )}
+                      {selectedCase.found_report.private_details.contents_description && (
+                        <p><strong className="text-[#F4EAD8]">Contents Description:</strong> {selectedCase.found_report.private_details.contents_description}</p>
+                      )}
+                      {selectedCase.found_report.private_details.confidential_clues && (
+                        <p><strong className="text-[#F4EAD8]">Confidential Clues:</strong> {selectedCase.found_report.private_details.confidential_clues}</p>
+                      )}
                     </div>
+                  ) : (
+                    <p className="italic text-[#DCC5A3]/70">No hidden verification details recorded on this found report.</p>
                   )}
                 </div>
 
@@ -251,15 +249,47 @@ export const AssignedCasesPage: React.FC = () => {
                     </div>
                   )}
                 </div>
+
+                <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#9C5263]/30 space-y-1">
+                  <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Claimant&apos;s Lost Report Private Details</span>
+                  <p>
+                    {[
+                      selectedCase.lost_report?.private_details?.unique_marks,
+                      selectedCase.lost_report?.private_details?.hidden_characteristics,
+                      selectedCase.lost_report?.private_details?.contents_description,
+                      selectedCase.lost_report?.private_details?.confidential_clues,
+                    ]
+                      .filter(Boolean)
+                      .join(' • ') ||
+                      selectedCase.lost_report?.description ||
+                      'Registered with verified confidential identification parameters.'}
+                  </p>
+                  {Array.isArray(selectedCase.lost_report?.photographs) && selectedCase.lost_report.photographs.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-2">
+                      {selectedCase.lost_report.photographs.map((photo: any) => {
+                        const src = resolveImageUrl(photo.thumbnail_url || photo.file_url);
+                        if (!src) return null;
+                        return (
+                          <img
+                            key={photo.id}
+                            src={src}
+                            alt="Lost reference"
+                            className="w-12 h-12 rounded-lg object-cover border border-[#E9C68A]/30"
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* Right Card: Claimant Submitted Evidence (Deep Wine Surface) */}
+            {/* Right Card: Section B - Claimant's Ownership Answers (Deep Wine Surface) */}
             <div className="rounded-3xl bg-[#351C2B] border-2 border-[#A77A67]/50 p-6 sm:p-8 shadow-2xl space-y-5">
               <div className="flex items-center justify-between border-b border-[#A77A67]/30 pb-4">
                 <div className="flex items-center gap-2">
                   <FileText className="w-4 h-4 text-[#E9C68A]" />
-                  <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">Claimant Evidence</h4>
+                  <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">Section B – Claimant&apos;s Ownership Answers</h4>
                 </div>
                 <Badge variant="gold" className="text-[10px]">Proof Challenge</Badge>
               </div>

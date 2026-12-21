@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { PackageCheck, MapPin, Calendar, Clock, ShieldCheck, ArrowRight, Sparkles, Camera, AlertCircle, Trash2 } from 'lucide-react';
+import { PackageCheck, MapPin, Calendar, Clock, ShieldCheck, ArrowRight, Sparkles, Camera, AlertCircle, Trash2, Lock, EyeOff } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
@@ -22,6 +22,7 @@ export const ReportFoundPage: React.FC = () => {
   const [uploadedPhotographs, setUploadedPhotographs] = useState<ReportPhotograph[]>([]);
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
   const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [privateDetailsError, setPrivateDetailsError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
 
@@ -42,6 +43,10 @@ export const ReportFoundPage: React.FC = () => {
     landmark: '',
     reporter_phone: '',
     event_date: new Date().toISOString().split('T')[0],
+    unique_marks: '',
+    hidden_characteristics: '',
+    contents_description: '',
+    confidential_clues: '',
   });
 
   const handleDeleteUploadedPhoto = async (photoId: string) => {
@@ -81,6 +86,21 @@ export const ReportFoundPage: React.FC = () => {
       }
       setPhoneError(null);
 
+      const hasPrivateDetail = [
+        formData.unique_marks,
+        formData.hidden_characteristics,
+        formData.contents_description,
+        formData.confidential_clues,
+      ].some((val) => val.trim().length > 0);
+      if (!hasPrivateDetail) {
+        const msg = 'Please provide at least one hidden verification detail that only the true owner would know.';
+        setPrivateDetailsError(msg);
+        toast.error(msg);
+        setLoading(false);
+        return;
+      }
+      setPrivateDetailsError(null);
+
       const catUuid = reportService.resolveCategoryUuid(formData.category_id, categories);
       const created = await reportService.createReport(
         {
@@ -97,6 +117,12 @@ export const ReportFoundPage: React.FC = () => {
           landmark: formData.landmark || undefined,
           reporter_phone: phoneValidation.normalized,
           event_date: formData.event_date,
+          private_details: {
+            unique_marks: formData.unique_marks.trim() || undefined,
+            hidden_characteristics: formData.hidden_characteristics.trim() || undefined,
+            contents_description: formData.contents_description.trim() || undefined,
+            confidential_clues: formData.confidential_clues.trim() || undefined,
+          },
         },
         photos
       );
@@ -263,7 +289,79 @@ export const ReportFoundPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Section 3: Found Item Photographs (Optional) */}
+        {/* Section 3: Private Ownership Verification Details (Plum & Gold Border Card) */}
+        <div className="rounded-3xl bg-[#302333] border-2 border-[#E9C68A]/50 p-6 sm:p-8 shadow-2xl space-y-6">
+          <div className="flex items-center justify-between border-b border-[#9C5263]/40 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#24151D] border border-[#E9C68A]/40 flex items-center justify-center text-[#E9C68A]">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xl font-serif font-bold text-[#F4EAD8]">3. Private Verification Details *</h2>
+                <p className="text-xs text-[#E9C68A] font-medium">Strictly Confidential — Never Shown to Claimants or Public APIs</p>
+              </div>
+            </div>
+            <Badge variant="gold" className="text-[10px]">Officer Eyes Only</Badge>
+          </div>
+
+          <div className="p-4 rounded-xl bg-[#24151D]/60 border border-[#A77A67]/30 flex items-start gap-3">
+            <EyeOff className="w-5 h-5 text-[#E9C68A] shrink-0 mt-0.5" />
+            <p className="text-xs text-[#DCC5A3]/80 leading-relaxed">
+              Record at least one private detail that only the true owner would know (do not repeat this in the public description). Authorized Admins and Security Officers will compare these details against each claimant&apos;s independent answers.
+            </p>
+          </div>
+
+          {privateDetailsError && (
+            <div className="flex items-start gap-2 p-3 rounded-xl bg-red-900/30 border border-red-500/40 text-red-200 text-xs">
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+              <span>{privateDetailsError}</span>
+            </div>
+          )}
+
+          <div className="space-y-4">
+            <Input
+              label="Unique Marks / Scratches / Engravings"
+              placeholder="e.g. Small scratch on bottom corner, initials engraved inside clasp"
+              value={formData.unique_marks}
+              onChange={(e) => {
+                setFormData({ ...formData, unique_marks: e.target.value });
+                if (privateDetailsError) setPrivateDetailsError(null);
+              }}
+            />
+            <Textarea
+              label="Hidden Characteristics / Unlisted Features"
+              rows={2}
+              placeholder="e.g. Sticker inside battery cover, lockscreen wallpaper description, custom keychain tag"
+              value={formData.hidden_characteristics}
+              onChange={(e) => {
+                setFormData({ ...formData, hidden_characteristics: e.target.value });
+                if (privateDetailsError) setPrivateDetailsError(null);
+              }}
+            />
+            <Textarea
+              label="Internal Contents Description"
+              rows={2}
+              placeholder="e.g. Transit card, specific receipts, or items stored inside compartments"
+              value={formData.contents_description}
+              onChange={(e) => {
+                setFormData({ ...formData, contents_description: e.target.value });
+                if (privateDetailsError) setPrivateDetailsError(null);
+              }}
+            />
+            <Textarea
+              label="Additional Confidential Clues"
+              rows={2}
+              placeholder="Any other private detail only the rightful owner can accurately describe..."
+              value={formData.confidential_clues}
+              onChange={(e) => {
+                setFormData({ ...formData, confidential_clues: e.target.value });
+                if (privateDetailsError) setPrivateDetailsError(null);
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Section 4: Found Item Photographs (Optional) */}
         <div className="rounded-3xl bg-[#512638] border-2 border-[#A77A67]/40 p-6 sm:p-8 shadow-2xl space-y-6">
           <div className="flex items-center justify-between border-b border-[#A77A67]/30 pb-4">
             <div className="flex items-center gap-2.5">
@@ -271,7 +369,7 @@ export const ReportFoundPage: React.FC = () => {
                 <Camera className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-xl font-serif font-bold text-[#F4EAD8]">3. Found Item Photographs</h2>
+                <h2 className="text-xl font-serif font-bold text-[#F4EAD8]">4. Found Item Photographs</h2>
                 <p className="text-xs text-[#DCC5A3]/70">Optional clear photos of the exterior item (up to 5 images, max 5MB each) for AI visual matching.</p>
               </div>
             </div>

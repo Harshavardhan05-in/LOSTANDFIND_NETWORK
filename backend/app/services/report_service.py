@@ -30,6 +30,7 @@ from app.models.report import (
 )
 from app.models.user import User, UserRole
 from app.schemas.report import ReportCreate, ReportUpdate
+from app.services.audit_service import AuditService
 
 logger = logging.getLogger(__name__)
 
@@ -90,21 +91,36 @@ class ReportService:
         self.db.add(report)
         await self.db.flush()
 
-        # Handle confidential clues (strictly private)
-        if payload.private_details and (
-            payload.private_details.unique_marks
-            or payload.private_details.hidden_characteristics
-            or payload.private_details.contents_description
-            or payload.private_details.confidential_clues
-        ):
-            private_item = PrivateItemDetail(
-                report_id=report.id,
-                unique_marks=payload.private_details.unique_marks,
-                hidden_characteristics=payload.private_details.hidden_characteristics,
-                contents_description=payload.private_details.contents_description,
-                confidential_clues=payload.private_details.confidential_clues,
-            )
-            self.db.add(private_item)
+        # Handle confidential clues (strictly private, stored for both LOST and FOUND reports)
+        if payload.private_details:
+            cleaned_private = {
+                field: (val.strip() or None) if isinstance(val, str) else None
+                for field, val in {
+                    "unique_marks": payload.private_details.unique_marks,
+                    "hidden_characteristics": payload.private_details.hidden_characteristics,
+                    "contents_description": payload.private_details.contents_description,
+                    "confidential_clues": payload.private_details.confidential_clues,
+                }.items()
+            }
+            provided_fields = [k for k, v in cleaned_private.items() if v]
+            if provided_fields:
+                private_item = PrivateItemDetail(
+                    report_id=report.id,
+                    **cleaned_private,
+                )
+                self.db.add(private_item)
+                await AuditService.log_action(
+                    db=self.db,
+                    user_id=user_id,
+                    action="report_private_details_recorded",
+                    resource_type="report",
+                    resource_id=report.id,
+                    new_values={
+                        "report_type": report.type.value,
+                        "fields_provided": provided_fields,
+                    },
+                    commit=False,
+                )
 
         await self.db.commit()
 
@@ -148,6 +164,36 @@ class ReportService:
             )
             await self.db.rollback()
 
+    async def _is_officer_restricted_from_found_report(
+        self,
+        report: Report,
+        current_user: User | None,
+    ) -> bool:
+        """Return True if a Security Officer is conflicted on or restricted from this found report."""
+        if not current_user or current_user.role != UserRole.SECURITY_OFFICER:
+            return False
+        if str(report.user_id) == str(current_user.id):
+            return False
+        if report.type != ReportType.FOUND:
+            return False
+
+        claims_res = await self.db.execute(
+            select(Claim.claimant_id, Claim.assigned_officer_id).where(
+                Claim.found_report_id == report.id
+            )
+        )
+        rows = claims_res.all()
+        if not rows:
+            return False
+        uid = str(current_user.id)
+        if any(str(cid) == uid for cid, _ in rows):
+            return True
+        has_accessible_claim = any(
+            assigned_id is None or str(assigned_id) == uid
+            for _, assigned_id in rows
+        )
+        return not has_accessible_claim
+
     async def get_report_by_id(
         self,
         report_id: uuid.UUID,
@@ -180,6 +226,11 @@ class ReportService:
                 and current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
             )
             if not (is_owner or is_officer_or_admin):
+                self.db.expunge(report)
+                report.private_details = None
+                return report
+            # Conflict-of-interest & case-assignment guard for Security Officers on FOUND reports
+            if await self._is_officer_restricted_from_found_report(report, current_user):
                 self.db.expunge(report)
                 report.private_details = None
                 return report
@@ -267,6 +318,7 @@ class ReportService:
 
         # Apply updates
         update_data = payload.model_dump(exclude_unset=True)
+        private_payload = update_data.pop("private_details", None)
         if "reporter_phone" in update_data:
             if report.type != ReportType.FOUND and update_data["reporter_phone"] is not None:
                 raise ValidationError("Reporter contact mobile number is only supported on FOUND reports.")
@@ -279,6 +331,46 @@ class ReportService:
                 update_data["reward_amount"] = Decimal(0)
         for key, val in update_data.items():
             setattr(report, key, val)
+
+        if private_payload is not None:
+            allowed_private_fields = (
+                "unique_marks",
+                "hidden_characteristics",
+                "contents_description",
+                "confidential_clues",
+            )
+            cleaned_updates = {
+                k: (v.strip() or None) if isinstance(v, str) else None
+                for k, v in private_payload.items()
+                if k in allowed_private_fields
+            }
+            if cleaned_updates:
+                if report.private_details is None:
+                    has_any_value = any(v is not None for v in cleaned_updates.values())
+                    if has_any_value:
+                        report.private_details = PrivateItemDetail(
+                            report_id=report.id,
+                            unique_marks=cleaned_updates.get("unique_marks"),
+                            hidden_characteristics=cleaned_updates.get("hidden_characteristics"),
+                            contents_description=cleaned_updates.get("contents_description"),
+                            confidential_clues=cleaned_updates.get("confidential_clues"),
+                        )
+                        self.db.add(report.private_details)
+                else:
+                    for k, v in cleaned_updates.items():
+                        setattr(report.private_details, k, v)
+                await AuditService.log_action(
+                    db=self.db,
+                    user_id=user.id,
+                    action="report_private_details_updated",
+                    resource_type="report",
+                    resource_id=report.id,
+                    new_values={
+                        "report_type": report.type.value,
+                        "updated_fields": sorted(cleaned_updates.keys()),
+                    },
+                    commit=False,
+                )
 
         await self.db.commit()
         await self.db.refresh(report)
@@ -296,6 +388,8 @@ class ReportService:
         is_staff = current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
         if not (is_owner or is_staff):
             raise ForbiddenError("You are not authorized to access this report's contact details.")
+        if await self._is_officer_restricted_from_found_report(report, current_user):
+            raise ForbiddenError("You are not authorized to access contact details for this restricted report.")
         return {"report_id": report.id, "reporter_phone": report.reporter_phone}
 
     async def cancel_report(self, report_id: uuid.UUID, user: User) -> None:

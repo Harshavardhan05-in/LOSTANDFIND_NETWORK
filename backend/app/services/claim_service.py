@@ -54,9 +54,38 @@ class ClaimService:
             selectinload(Claim.answers),
             selectinload(Claim.lost_report).selectinload(Report.private_details),
             selectinload(Claim.lost_report).selectinload(Report.photographs),
+            selectinload(Claim.found_report).selectinload(Report.private_details),
             selectinload(Claim.found_report).selectinload(Report.photographs),
             selectinload(Claim.found_report).selectinload(Report.user),
         )
+
+    @staticmethod
+    def _is_conflict_party(claim: Claim, user_id: uuid.UUID) -> bool:
+        """Return True if the user is personally involved as claimant, lost owner, or finder."""
+        uid = str(user_id)
+        if str(claim.claimant_id) == uid:
+            return True
+        if claim.lost_report and str(claim.lost_report.user_id) == uid:
+            return True
+        if claim.found_report and str(claim.found_report.user_id) == uid:
+            return True
+        return False
+
+    @classmethod
+    def _is_authorized_reviewer(
+        cls,
+        claim: Claim,
+        user_id: uuid.UUID,
+        user_role: UserRole | None,
+    ) -> bool:
+        """Return True only when user is an authorized, non-conflicted reviewer for this claim."""
+        if user_role not in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN):
+            return False
+        if cls._is_conflict_party(claim, user_id):
+            return False
+        if user_role == UserRole.SUPER_ADMIN:
+            return True
+        return claim.assigned_officer_id is None or str(claim.assigned_officer_id) == str(user_id)
 
     def serialize_claim(
         self,
@@ -73,10 +102,11 @@ class ClaimService:
         handover_code = f"FN-{claim.id.hex[:4].upper()}"
 
         is_claimant = str(claim.claimant_id) == str(current_user_id)
-        can_view_evidence = is_staff or is_claimant
+        effective_staff = bool(is_staff) and not self._is_conflict_party(claim, current_user_id)
+        can_view_evidence = effective_staff or is_claimant
         is_approved_for_contact = (
             claim.status in (ClaimStatus.APPROVED, ClaimStatus.RESOLVED)
-            and (is_claimant or is_staff)
+            and (is_claimant or effective_staff)
         )
 
         lost_summary: ClaimReportSummary | None = None
@@ -84,7 +114,7 @@ class ClaimService:
             lr = claim.lost_report
             priv = (
                 PrivateItemDetailResponse.model_validate(lr.private_details)
-                if is_staff and lr.private_details
+                if effective_staff and lr.private_details
                 else None
             )
             lost_summary = ClaimReportSummary(
@@ -111,6 +141,11 @@ class ClaimService:
         reporter_contact: ReporterContactResponse | None = None
         if claim.found_report:
             fr = claim.found_report
+            found_priv = (
+                PrivateItemDetailResponse.model_validate(fr.private_details)
+                if effective_staff and fr.private_details
+                else None
+            )
             found_summary = ClaimReportSummary(
                 id=fr.id,
                 type=fr.type,
@@ -127,8 +162,8 @@ class ClaimService:
                 landmark=fr.landmark,
                 event_date=fr.event_date,
                 photographs=[ReportPhotoResponse.model_validate(p) for p in (fr.photographs or [])],
-                private_details=None,
-                reporter_phone=fr.reporter_phone if is_staff else None,
+                private_details=found_priv,
+                reporter_phone=fr.reporter_phone if effective_staff else None,
             )
             if is_approved_for_contact:
                 reporter_user = getattr(fr, "user", None)
@@ -242,7 +277,7 @@ class ClaimService:
             q_res = await self.db.execute(
                 select(VerificationQuestion.id).where(
                     VerificationQuestion.id.in_(q_ids),
-                    VerificationQuestion.found_report_id == payload.found_report_id,
+                    VerificationQuestion.report_id == payload.found_report_id,
                 )
             )
             valid_q_ids = set(q_res.scalars().all())
@@ -260,12 +295,12 @@ class ClaimService:
         self.db.add(claim)
         await self.db.flush()
 
-        # Add evidence line items
+        # Add evidence line items (ignore client-supplied file_path to prevent arbitrary path injection)
         for ev in payload.evidence:
             evidence_item = ClaimEvidence(
                 claim_id=claim.id,
                 evidence_type=ev.evidence_type,
-                file_path=ev.file_path,
+                file_path=None,
                 file_url=ev.file_url,
                 description=ev.description,
             )
@@ -392,7 +427,7 @@ class ClaimService:
             q_res = await self.db.execute(
                 select(VerificationQuestion.id).where(
                     VerificationQuestion.id.in_(q_ids),
-                    VerificationQuestion.found_report_id == found_report_id,
+                    VerificationQuestion.report_id == found_report_id,
                 )
             )
             if set(q_res.scalars().all()) != q_ids:
@@ -503,7 +538,7 @@ class ClaimService:
             q_res = await self.db.execute(
                 select(VerificationQuestion.id).where(
                     VerificationQuestion.id.in_(q_ids),
-                    VerificationQuestion.found_report_id == claim.found_report_id,
+                    VerificationQuestion.report_id == claim.found_report_id,
                 )
             )
             if set(q_res.scalars().all()) != q_ids:
@@ -574,14 +609,24 @@ class ClaimService:
         evidence_id: uuid.UUID,
         current_user: User,
     ) -> tuple[bytes, str, str]:
-        """Authorize and fetch private evidence binary bytes for claimant or staff only."""
-        claim = (await self.db.execute(select(Claim).where(Claim.id == claim_id))).scalar_one_or_none()
+        """Authorize and fetch private evidence binary bytes for claimant or authorized reviewer only."""
+        stmt = (
+            select(Claim)
+            .options(
+                selectinload(Claim.lost_report),
+                selectinload(Claim.found_report),
+            )
+            .where(Claim.id == claim_id)
+        )
+        claim = (await self.db.execute(stmt)).scalar_one_or_none()
         if not claim:
             raise NotFoundError("Claim not found.")
 
-        is_staff = current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+        is_authorized_reviewer = self._is_authorized_reviewer(
+            claim, current_user.id, current_user.role
+        )
         is_claimant = str(claim.claimant_id) == str(current_user.id)
-        if not (is_claimant or is_staff):
+        if not (is_claimant or is_authorized_reviewer):
             raise ForbiddenError("You are not authorized to access this private evidence.")
 
         ev = (
@@ -609,16 +654,21 @@ class ClaimService:
         """Expose Found reporter mobile number strictly after claim approval and to approved claimant or staff."""
         stmt = (
             select(Claim)
-            .options(selectinload(Claim.found_report).selectinload(Report.user))
+            .options(
+                selectinload(Claim.lost_report),
+                selectinload(Claim.found_report).selectinload(Report.user),
+            )
             .where(Claim.id == claim_id)
         )
         claim = (await self.db.execute(stmt)).scalar_one_or_none()
         if not claim:
             raise NotFoundError("Claim not found.")
 
-        is_staff = current_user.role in [UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN]
+        is_authorized_reviewer = self._is_authorized_reviewer(
+            claim, current_user.id, current_user.role
+        )
         is_claimant = str(claim.claimant_id) == str(current_user.id)
-        if not (is_claimant or is_staff):
+        if not (is_claimant or is_authorized_reviewer):
             raise ForbiddenError("You are not authorized to access reporter contact details for this claim.")
 
         if claim.status not in (ClaimStatus.APPROVED, ClaimStatus.RESOLVED):
@@ -646,6 +696,7 @@ class ClaimService:
         claim_id: uuid.UUID,
         current_user_id: uuid.UUID,
         is_staff: bool = False,
+        user_role: UserRole | None = None,
     ) -> ClaimResponse:
         """Retrieve full claim with evidence and answers with permission checks."""
         stmt = select(Claim).options(*self._claim_load_options()).where(Claim.id == claim_id)
@@ -655,14 +706,27 @@ class ClaimService:
         if not claim:
             raise NotFoundError("Claim not found.")
 
-        # Access check
-        if not is_staff:
-            is_claimant = claim.claimant_id == current_user_id
-            is_finder = claim.found_report and claim.found_report.user_id == current_user_id
-            if not (is_claimant or is_finder):
-                raise ForbiddenError("Unauthorized access to this claim.")
+        is_claimant = str(claim.claimant_id) == str(current_user_id)
+        is_finder = bool(claim.found_report and str(claim.found_report.user_id) == str(current_user_id))
 
-        return self.serialize_claim(claim, current_user_id=current_user_id, is_staff=is_staff)
+        # Access check
+        if user_role is not None:
+            can_review = self._is_authorized_reviewer(claim, current_user_id, user_role)
+            if user_role == UserRole.SUPER_ADMIN:
+                pass
+            elif user_role == UserRole.SECURITY_OFFICER:
+                if not (can_review or is_claimant or is_finder):
+                    raise ForbiddenError("You are not authorized to access this restricted case.")
+            else:
+                if not (is_claimant or is_finder):
+                    raise ForbiddenError("Unauthorized access to this claim.")
+            effective_staff = can_review
+        else:
+            if not is_staff and not (is_claimant or is_finder):
+                raise ForbiddenError("Unauthorized access to this claim.")
+            effective_staff = bool(is_staff) and not self._is_conflict_party(claim, current_user_id)
+
+        return self.serialize_claim(claim, current_user_id=current_user_id, is_staff=effective_staff)
 
     async def list_user_claims(
         self,
@@ -670,10 +734,20 @@ class ClaimService:
         page: int = 1,
         page_size: int = 20,
         is_staff: bool = False,
+        user_role: UserRole | None = None,
     ) -> tuple[list[ClaimResponse], int]:
-        """List claims made by the user, against user's found reports, or all claims for staff."""
+        """List claims made by the user, against user's found reports, or authorized queue for staff."""
         query = select(Claim).options(*self._claim_load_options())
-        if not is_staff:
+        if is_staff and user_role == UserRole.SECURITY_OFFICER:
+            query = query.outerjoin(Report, Claim.found_report_id == Report.id).where(
+                or_(
+                    Claim.assigned_officer_id == user_id,
+                    Claim.assigned_officer_id.is_(None),
+                    Claim.claimant_id == user_id,
+                    Report.user_id == user_id,
+                )
+            )
+        elif not is_staff:
             query = query.outerjoin(Report, Claim.found_report_id == Report.id).where(
                 or_(Claim.claimant_id == user_id, Report.user_id == user_id)
             )
@@ -686,10 +760,15 @@ class ClaimService:
         items_res = await self.db.execute(query)
         items = list(items_res.scalars().all())
 
-        serialized = [
-            self.serialize_claim(c, current_user_id=user_id, is_staff=is_staff)
-            for c in items
-        ]
+        serialized = []
+        for c in items:
+            if user_role is not None:
+                effective_staff = is_staff and self._is_authorized_reviewer(c, user_id, user_role)
+            else:
+                effective_staff = bool(is_staff) and not self._is_conflict_party(c, user_id)
+            serialized.append(
+                self.serialize_claim(c, current_user_id=user_id, is_staff=effective_staff)
+            )
         return serialized, total
 
     async def review_claim(
@@ -716,6 +795,13 @@ class ClaimService:
 
         if claim.found_report and str(claim.found_report.user_id) == str(officer.id):
             raise ForbiddenError("Found report owners cannot adjudicate claims against their own found reports.")
+
+        if (
+            officer.role == UserRole.SECURITY_OFFICER
+            and claim.assigned_officer_id is not None
+            and str(claim.assigned_officer_id) != str(officer.id)
+        ):
+            raise ForbiddenError("This case is assigned to another Security Officer.")
 
         if claim.status in (ClaimStatus.RESOLVED, ClaimStatus.CANCELLED):
             raise ValidationError(f"Cannot review a claim that is already {claim.status.value}.")
