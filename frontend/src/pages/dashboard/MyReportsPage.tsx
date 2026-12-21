@@ -4,6 +4,8 @@ import { FileQuestion, PackageCheck, Plus, MapPin, Calendar, ArrowRight, Eye, Ed
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { api } from '@/services/api';
+import { reportService } from '@/services/report.service';
+import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
 export const MyReportsPage: React.FC = () => {
@@ -38,6 +40,18 @@ export const MyReportsPage: React.FC = () => {
       await fetchUserReports();
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to cancel report.');
+    }
+  };
+
+  const handleDeletePhoto = async (reportId: string, photoId: string) => {
+    try {
+      const updated = await reportService.deleteReportPhoto(reportId, photoId);
+      setReports((prev) =>
+        prev.map((r) => (r.id === reportId ? { ...r, photographs: updated.photographs || [] } : r))
+      );
+      toast.success('Photograph removed.');
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to remove photograph.');
     }
   };
 
@@ -173,6 +187,42 @@ export const MyReportsPage: React.FC = () => {
                         </>
                       )}
                     </div>
+
+                    {Array.isArray(report.photographs) && report.photographs.length > 0 && (
+                      <div className="flex flex-wrap gap-2 pt-2">
+                        {report.photographs.map((photo: any) => {
+                          const imgSrc = resolveImageUrl(photo.thumbnail_url || photo.file_url);
+                          if (!imgSrc) return null;
+                          return (
+                            <div
+                              key={photo.id}
+                              className="relative group w-16 h-16 rounded-xl overflow-hidden bg-[#24151D] border border-[#E9C68A]/30 shrink-0"
+                            >
+                              <img
+                                src={imgSrc}
+                                alt={report.item_name || 'Report photo'}
+                                className="w-full h-full object-cover"
+                              />
+                              {photo.is_primary && (
+                                <span className="absolute bottom-0.5 left-0.5 bg-[#E9C68A] text-[#24151D] text-[8px] font-bold px-1 rounded">
+                                  Primary
+                                </span>
+                              )}
+                              {report.status === 'active' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePhoto(report.id, photo.id)}
+                                  className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/70 hover:bg-red-600 text-white opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity"
+                                  title="Delete photograph"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-3">

@@ -39,6 +39,7 @@ export interface Report {
   time_lost_found: string | null;
   location: ReportLocation;
   images: ReportImage[];
+  photographs?: ReportPhotograph[];
   status: ReportStatus;
   reward_amount: number | null;
   reward_type: 'cash' | 'points' | 'none';
@@ -62,6 +63,17 @@ export interface ReportImage {
   thumbnail_url: string;
   is_primary: boolean;
   ai_labels: string[];
+}
+
+export interface ReportPhotograph {
+  id: string;
+  file_path: string;
+  file_url: string;
+  thumbnail_url?: string | null;
+  order: number;
+  is_primary: boolean;
+  content_type?: string;
+  file_size?: number;
 }
 
 export interface CreateReportRequest {

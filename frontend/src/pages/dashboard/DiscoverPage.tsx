@@ -3,7 +3,7 @@ import { Search, Filter, Camera, MapPin, Calendar, Sparkles, ArrowRight, Eye, Sh
 import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
-import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS } from '@/lib/constants';
+import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, resolveImageUrl } from '@/lib/constants';
 import { api } from '@/services/api';
 import { CategoryOption, reportService } from '@/services/report.service';
 import { resolveDiscoverCategoryFilter } from '@/lib/categoryFilter';
@@ -230,12 +230,29 @@ export const DiscoverPage: React.FC = () => {
                 ? 'bg-[#302333] border-[#9C5263]/60' 
                 : 'bg-[#351C2B] border-[#A77A67]/50';
 
+              const primaryPhoto =
+                Array.isArray(item.photographs) && item.photographs.length > 0
+                  ? item.photographs.find((p: any) => p.is_primary) || item.photographs[0]
+                  : null;
+              const primaryPhotoUrl = primaryPhoto
+                ? resolveImageUrl(primaryPhoto.thumbnail_url || primaryPhoto.file_url)
+                : undefined;
+
               return (
                 <div
                   key={item.id}
                   className={`rounded-3xl border-2 p-6 shadow-2xl flex flex-col justify-between transition-all hover:scale-[1.01] ${surfaceClass}`}
                 >
                   <div>
+                    {primaryPhotoUrl && (
+                      <div className="mb-4 rounded-2xl overflow-hidden border border-white/10 bg-[#24151D] h-40">
+                        <img
+                          src={primaryPhotoUrl}
+                          alt={item.item_name || item.title || 'Report photograph'}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    )}
                     <div className="flex items-center justify-between mb-4">
                       <Badge variant={item.type === 'lost' ? 'danger' : 'forest'} className="text-[11px] font-semibold">
                         {item.type?.toUpperCase()}

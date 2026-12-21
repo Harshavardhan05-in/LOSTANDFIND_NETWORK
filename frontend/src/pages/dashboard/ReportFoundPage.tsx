@@ -1,19 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { PackageCheck, MapPin, Calendar, Clock, ShieldCheck, ArrowRight, Sparkles } from 'lucide-react';
+import { PackageCheck, MapPin, Calendar, Clock, ShieldCheck, ArrowRight, Sparkles, Camera, AlertCircle, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
 import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
-import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS } from '@/lib/constants';
-import { CategoryOption, reportService } from '@/services/report.service';
+import { ImageUpload } from '@/components/ui/ImageUpload';
+import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, MAX_IMAGES_PER_REPORT, resolveImageUrl } from '@/lib/constants';
+import { CategoryOption, PhotoUploadPartialError, reportService } from '@/services/report.service';
+import { ReportPhotograph } from '@/types/report.types';
 import toast from 'react-hot-toast';
 
 export const ReportFoundPage: React.FC = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
+  const [photos, setPhotos] = useState<File[]>([]);
+  const [createdReportId, setCreatedReportId] = useState<string | null>(null);
+  const [uploadedPhotographs, setUploadedPhotographs] = useState<ReportPhotograph[]>([]);
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
 
@@ -35,29 +41,72 @@ export const ReportFoundPage: React.FC = () => {
     event_date: new Date().toISOString().split('T')[0],
   });
 
+  const handleDeleteUploadedPhoto = async (photoId: string) => {
+    if (!createdReportId) return;
+    try {
+      const updated = await reportService.deleteReportPhoto(createdReportId, photoId);
+      setUploadedPhotographs(updated.photographs || []);
+      toast.success('Uploaded photograph removed.');
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || err.message || 'Failed to delete photograph');
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
+    setPhotoUploadError(null);
     try {
+      if (createdReportId) {
+        if (photos.length > 0) {
+          const updated = await reportService.uploadReportPhotos(createdReportId, photos);
+          setUploadedPhotographs(updated.photographs || []);
+          toast.success(`Uploaded ${photos.length} photograph(s) to your saved report!`);
+        } else {
+          toast.success('Saved report verified! Redirecting to your reports.');
+        }
+        navigate('/dashboard/my-reports');
+        return;
+      }
+
       const catUuid = reportService.resolveCategoryUuid(formData.category_id, categories);
-      await reportService.createReport({
-        type: 'found',
-        category_id: catUuid,
-        item_name: formData.item_name,
-        brand: formData.brand || undefined,
-        color: formData.color || undefined,
-        description: formData.description,
-        state,
-        district,
-        city: formData.city || undefined,
-        area: formData.area || undefined,
-        landmark: formData.landmark || undefined,
-        event_date: formData.event_date,
-      });
-      toast.success('Found item reported successfully! AI matching scan is running.');
+      const created = await reportService.createReport(
+        {
+          type: 'found',
+          category_id: catUuid,
+          item_name: formData.item_name,
+          brand: formData.brand || undefined,
+          color: formData.color || undefined,
+          description: formData.description,
+          state,
+          district,
+          city: formData.city || undefined,
+          area: formData.area || undefined,
+          landmark: formData.landmark || undefined,
+          event_date: formData.event_date,
+        },
+        photos
+      );
+      setUploadedPhotographs(created.photographs || []);
+      toast.success(
+        photos.length > 0
+          ? `Found item reported with ${photos.length} photograph(s)! AI matching scan is running.`
+          : 'Found item reported successfully! AI matching scan is running.'
+      );
       navigate('/dashboard/my-reports');
     } catch (err: any) {
-      toast.error(err.response?.data?.message || err.response?.data?.detail || err.message || 'Failed to submit report');
+      if (err instanceof PhotoUploadPartialError) {
+        setCreatedReportId(err.report.id);
+        setUploadedPhotographs(err.report.photographs || []);
+        setPhotoUploadError(err.message);
+        toast.error(err.message);
+      } else if (createdReportId) {
+        const msg = err.message || 'Photograph upload failed. Retry or remove failing files.';
+        setPhotoUploadError(msg);
+        toast.error(msg);
+      } else {
+        toast.error(err.response?.data?.message || err.response?.data?.detail || err.message || 'Failed to submit report');
+      }
     } finally {
       setLoading(false);
     }
@@ -187,6 +236,77 @@ export const ReportFoundPage: React.FC = () => {
           </div>
         </div>
 
+        {/* Section 3: Found Item Photographs (Optional) */}
+        <div className="rounded-3xl bg-[#512638] border-2 border-[#A77A67]/40 p-6 sm:p-8 shadow-2xl space-y-6">
+          <div className="flex items-center justify-between border-b border-[#A77A67]/30 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#24151D] border border-[#E9C68A]/40 flex items-center justify-center text-[#E9C68A]">
+                <Camera className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xl font-serif font-bold text-[#F4EAD8]">3. Found Item Photographs</h2>
+                <p className="text-xs text-[#DCC5A3]/70">Optional clear photos of the exterior item (up to 5 images, max 5MB each) for AI visual matching.</p>
+              </div>
+            </div>
+            <Badge variant="gold" className="text-[10px]">Optional</Badge>
+          </div>
+
+          {photoUploadError && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-900/30 border border-red-500/40 text-red-200 text-xs">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+                <span>{photoUploadError}</span>
+              </div>
+              {createdReportId && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="border-red-300/40 text-[#F4EAD8] hover:bg-white/10 text-xs shrink-0"
+                  onClick={() => navigate('/dashboard/my-reports')}
+                >
+                  Skip &amp; View Reports
+                </Button>
+              )}
+            </div>
+          )}
+
+          {uploadedPhotographs.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-[#E9C68A]">Uploaded Photographs ({uploadedPhotographs.length})</p>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                {uploadedPhotographs.map((photo) => {
+                  const src = resolveImageUrl(photo.thumbnail_url || photo.file_url);
+                  return (
+                    <div
+                      key={photo.id}
+                      className="relative rounded-xl overflow-hidden bg-[#24151D] border border-[#E9C68A]/40 aspect-square"
+                    >
+                      {src && <img src={src} alt="Uploaded found item" className="w-full h-full object-cover" />}
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteUploadedPhoto(photo.id)}
+                        className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center transition-colors"
+                        title="Delete uploaded photograph"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <ImageUpload
+            images={photos}
+            onChange={setPhotos}
+            maxImages={MAX_IMAGES_PER_REPORT}
+            maxSizeMB={5}
+            disabled={loading}
+          />
+        </div>
+
         {/* Action Buttons */}
         <div className="flex items-center justify-end gap-4 pt-2">
           <Button type="button" variant="outline" className="border-[#A77A67]/50 text-[#F4EAD8] hover:bg-[#512638]" onClick={() => navigate(-1)}>
@@ -199,7 +319,7 @@ export const ReportFoundPage: React.FC = () => {
             className="font-bold shadow-xl flex items-center gap-2 px-8"
             isLoading={loading}
           >
-            <span>Log Found Report</span>
+            <span>{createdReportId ? 'Retry Photo Upload' : 'Log Found Report'}</span>
             <ArrowRight className="w-4 h-4" />
           </Button>
         </div>
