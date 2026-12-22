@@ -122,6 +122,12 @@ class ReportService:
                     commit=False,
                 )
 
+        # Materialize default category-based verification questions for FOUND reports
+        if report.type == ReportType.FOUND:
+            from app.services.verification_question_service import VerificationQuestionService
+
+            await VerificationQuestionService(self.db).ensure_default_questions_for_report(report)
+
         await self.db.commit()
 
         # Trigger automatic bidirectional AI matching in the background

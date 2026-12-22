@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/Badge';
 import { ImageUpload } from '@/components/ui/ImageUpload';
 import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, MAX_IMAGES_PER_REPORT, resolveImageUrl } from '@/lib/constants';
 import { validateReporterPhone } from '@/lib/phoneValidation';
-import { CategoryOption, PhotoUploadPartialError, reportService } from '@/services/report.service';
+import { CategoryOption, PhotoUploadPartialError, reportService, VerificationQuestionTemplate } from '@/services/report.service';
 import { ReportPhotograph } from '@/types/report.types';
 import toast from 'react-hot-toast';
 
@@ -25,6 +25,9 @@ export const ReportFoundPage: React.FC = () => {
   const [privateDetailsError, setPrivateDetailsError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
+  const [questionTemplates, setQuestionTemplates] = useState<VerificationQuestionTemplate[]>([]);
+  const [customQuestions, setCustomQuestions] = useState<string[]>([]);
+  const [newQuestionDraft, setNewQuestionDraft] = useState('');
 
   useEffect(() => {
     reportService.getCategories().then(setCategories).catch(() => {});
@@ -48,6 +51,27 @@ export const ReportFoundPage: React.FC = () => {
     contents_description: '',
     confidential_clues: '',
   });
+
+  useEffect(() => {
+    reportService
+      .getQuestionTemplates({ category_slug: formData.category_id })
+      .then(setQuestionTemplates)
+      .catch(() => setQuestionTemplates([]));
+  }, [formData.category_id]);
+
+  const handleAddCustomQuestion = () => {
+    const cleaned = newQuestionDraft.trim();
+    if (cleaned.length < 5) {
+      toast.error('Custom question must be at least 5 characters.');
+      return;
+    }
+    if (customQuestions.length >= 5) {
+      toast.error('You can add up to 5 custom verification questions.');
+      return;
+    }
+    setCustomQuestions((prev) => [...prev, cleaned]);
+    setNewQuestionDraft('');
+  };
 
   const handleDeleteUploadedPhoto = async (photoId: string) => {
     if (!createdReportId) return;
@@ -127,6 +151,13 @@ export const ReportFoundPage: React.FC = () => {
         photos
       );
       setUploadedPhotographs(created.photographs || []);
+      if (customQuestions.length > 0) {
+        await Promise.allSettled(
+          customQuestions.map((qText, idx) =>
+            reportService.addReportQuestion(created.id, qText, 100 + idx)
+          )
+        );
+      }
       toast.success(
         photos.length > 0
           ? `Found item reported with ${photos.length} photograph(s)! AI matching scan is running.`
@@ -358,6 +389,66 @@ export const ReportFoundPage: React.FC = () => {
                 if (privateDetailsError) setPrivateDetailsError(null);
               }}
             />
+
+            <div className="pt-4 border-t border-[#9C5263]/40 space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-[#E9C68A]">
+                  Category Verification Questions (Auto-attached for Claimants)
+                </p>
+                <p className="text-[11px] text-[#DCC5A3]/70">
+                  Do not include answers in questions. Claimants will answer these independently when filing a claim.
+                </p>
+              </div>
+              {questionTemplates.length > 0 && (
+                <ul className="space-y-1.5 text-[11px] text-[#DCC5A3]/85">
+                  {questionTemplates.map((t) => (
+                    <li key={t.key} className="p-2.5 rounded-xl bg-[#24151D]/50 border border-white/10">
+                      {t.question_text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {customQuestions.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[10px] uppercase font-bold text-[#E9C68A]">Your Custom Questions</p>
+                  {customQuestions.map((qText, idx) => (
+                    <div
+                      key={`${qText}-${idx}`}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#24151D]/70 border border-[#E9C68A]/30 text-[11px] text-[#F4EAD8]"
+                    >
+                      <span>{qText}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCustomQuestions((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-red-300 hover:text-red-200"
+                        title="Remove custom question"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="flex-1">
+                  <Input
+                    label="Add Custom Question (Optional)"
+                    placeholder="e.g. What sticker is inside the compartment?"
+                    value={newQuestionDraft}
+                    onChange={(e) => setNewQuestionDraft(e.target.value)}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleAddCustomQuestion}
+                  className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs sm:self-end shrink-0"
+                >
+                  Add Question
+                </Button>
+              </div>
+            </div>
           </div>
         </div>
 

@@ -18,7 +18,7 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.core.exceptions import ValidationError
-from app.models.claim import Claim, ClaimStatus
+from app.models.claim import AppealStatus, Claim, ClaimAppeal, ClaimStatus, VerificationAnswer
 from app.models.report import Report
 from app.models.user import SecurityOfficerProfile, User, UserRole
 from app.schemas.admin import OfficerAssignmentResponse, OfficerDutyUpdate
@@ -84,7 +84,8 @@ async def list_assigned_cases(
         select(Claim)
         .options(
             selectinload(Claim.evidence),
-            selectinload(Claim.answers),
+            selectinload(Claim.answers).selectinload(VerificationAnswer.question),
+            selectinload(Claim.appeals),
             selectinload(Claim.lost_report).selectinload(Report.private_details),
             selectinload(Claim.lost_report).selectinload(Report.photographs),
             selectinload(Claim.found_report).selectinload(Report.private_details),
@@ -94,10 +95,24 @@ async def list_assigned_cases(
         .order_by(Claim.created_at.desc())
     )
     if current_officer.role == UserRole.SECURITY_OFFICER:
+        appeal_subq = select(ClaimAppeal.claim_id).where(
+            ClaimAppeal.assigned_reviewer_id == current_officer.id,
+            ClaimAppeal.status.in_([AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value]),
+        )
+        unassigned_appeal_subq = select(ClaimAppeal.claim_id).where(
+            ClaimAppeal.assigned_reviewer_id.is_(None),
+            ClaimAppeal.status.in_([AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value]),
+            or_(
+                ClaimAppeal.original_reviewer_id.is_(None),
+                ClaimAppeal.original_reviewer_id != current_officer.id,
+            ),
+        )
         stmt = stmt.where(
             or_(
                 Claim.assigned_officer_id == current_officer.id,
-                Claim.assigned_officer_id.is_(None)
+                Claim.assigned_officer_id.is_(None),
+                Claim.id.in_(appeal_subq),
+                Claim.id.in_(unassigned_appeal_subq),
             )
         )
     if status_filter and status_filter != "all":

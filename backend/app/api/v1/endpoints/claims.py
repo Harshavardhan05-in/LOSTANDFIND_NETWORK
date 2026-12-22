@@ -14,9 +14,13 @@ from app.core.deps import get_current_user
 from app.core.exceptions import ValidationError
 from app.models.user import User, UserRole
 from app.schemas.claim import (
+    AppealReassignRequest,
+    AppealReviewRequest,
+    ClaimAppealResponse,
     ClaimCreate,
     ClaimEvidenceCreate,
     ClaimEvidenceResponse,
+    ClaimHistoryEntryResponse,
     ClaimResponse,
     ClaimUpdate,
     ReporterContactResponse,
@@ -219,3 +223,97 @@ async def get_approved_reporter_contact(
     """Reveal the found-report reporter mobile number strictly after claim approval."""
     service = ClaimService(db)
     return await service.get_reporter_contact(claim_id=claim_id, current_user=current_user)
+
+
+@router.post("/{claim_id}/appeal", response_model=ClaimAppealResponse, status_code=status.HTTP_201_CREATED)
+async def submit_claim_appeal(
+    claim_id: uuid.UUID,
+    appeal_reason: str = Form(...),
+    evidence_type: str = Form("appeal_evidence"),
+    files: list[UploadFile] = File(default=[]),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Appeal a rejected claim with an explanation and optional supporting private proof files."""
+    if len(files) > settings.MAX_PHOTOS_PER_REPORT:
+        raise ValidationError(
+            f"Cannot upload more than {settings.MAX_PHOTOS_PER_REPORT} evidence files at once."
+        )
+    uploaded_files: list[tuple[bytes, str]] = []
+    for f in files:
+        content = await StorageService.read_upload_bytes_limited(f)
+        uploaded_files.append((content, f.filename or "appeal_evidence.jpg"))
+
+    service = ClaimService(db)
+    return await service.submit_appeal(
+        claim_id=claim_id,
+        claimant=current_user,
+        appeal_reason=appeal_reason,
+        evidence_type=evidence_type,
+        uploaded_files=uploaded_files,
+    )
+
+
+@router.get("/{claim_id}/appeals", response_model=list[ClaimAppealResponse])
+async def list_claim_appeals(
+    claim_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List appeal records for a claim with strict authorization and redaction."""
+    service = ClaimService(db)
+    return await service.list_claim_appeals(claim_id=claim_id, current_user=current_user)
+
+
+@router.post("/{claim_id}/appeals/{appeal_id}/reassign", response_model=ClaimAppealResponse)
+async def reassign_claim_appeal(
+    claim_id: uuid.UUID,
+    appeal_id: uuid.UUID,
+    payload: AppealReassignRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Assign or reassign an active appeal to a different authorized reviewer."""
+    service = ClaimService(db)
+    return await service.reassign_appeal(
+        claim_id=claim_id,
+        appeal_id=appeal_id,
+        actor=current_user,
+        payload=payload,
+    )
+
+
+@router.post("/{claim_id}/appeals/{appeal_id}/review", response_model=ClaimResponse)
+async def review_claim_appeal(
+    claim_id: uuid.UUID,
+    appeal_id: uuid.UUID,
+    payload: AppealReviewRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Second-level appeal review decision ('upheld' or 'overturned') with mandatory reason."""
+    service = ClaimService(db)
+    return await service.review_appeal(
+        claim_id=claim_id,
+        appeal_id=appeal_id,
+        reviewer=current_user,
+        payload=payload,
+    )
+
+
+@router.get("/{claim_id}/history", response_model=PaginatedResponse[ClaimHistoryEntryResponse])
+async def get_claim_verification_history(
+    claim_id: uuid.UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve immutable, chronological, role-redacted verification history for a claim."""
+    service = ClaimService(db)
+    return await service.get_claim_history(
+        claim_id=claim_id,
+        current_user=current_user,
+        page=page,
+        page_size=page_size,
+    )

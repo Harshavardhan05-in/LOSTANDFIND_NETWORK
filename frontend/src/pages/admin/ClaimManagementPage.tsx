@@ -4,7 +4,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { adminService } from '@/services/admin.service';
 import { officerService } from '@/services/officer.service';
-import { claimService } from '@/services/claim.service';
+import { ClaimHistoryEntry, claimService } from '@/services/claim.service';
 import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
@@ -12,6 +12,11 @@ export const ClaimManagementPage: React.FC = () => {
   const [claims, setClaims] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedClaim, setSelectedClaim] = useState<any | null>(null);
+  const [officers, setOfficers] = useState<any[]>([]);
+  const [reassignOfficerId, setReassignOfficerId] = useState('');
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<ClaimHistoryEntry[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   const fetchClaims = async () => {
     setLoading(true);
@@ -35,6 +40,84 @@ export const ClaimManagementPage: React.FC = () => {
       window.open(objectUrl, '_blank', 'noopener,noreferrer');
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || err?.message || 'Unable to open private proof document.');
+    }
+  };
+
+  const handleInspectClaim = async (claim: any) => {
+    setSelectedClaim(claim);
+    setShowHistory(false);
+    setHistoryEntries([]);
+    setReassignOfficerId('');
+    if (claim.status === 'appealed' && officers.length === 0) {
+      adminService.getOfficers().then((rows) => setOfficers(Array.isArray(rows) ? rows : [])).catch(() => {});
+    }
+  };
+
+  const handleToggleHistory = async () => {
+    if (!selectedClaim) return;
+    if (showHistory) {
+      setShowHistory(false);
+      return;
+    }
+    setShowHistory(true);
+    setLoadingHistory(true);
+    try {
+      const page = await claimService.getClaimHistory(selectedClaim.id, { page: 1, page_size: 50 });
+      setHistoryEntries(page.items || []);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Unable to load verification history.');
+      setHistoryEntries([]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const handleReassignAppeal = async () => {
+    if (!selectedClaim || !reassignOfficerId) return;
+    const activeAppeal = (selectedClaim.appeals || []).find(
+      (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+    );
+    if (!activeAppeal) return;
+    try {
+      await claimService.reassignAppeal(selectedClaim.id, activeAppeal.id, {
+        reviewer_id: reassignOfficerId,
+        notes: 'Reassigned by Super Admin for independent second-level review.',
+      });
+      toast.success('Appeal reassigned to independent reviewer.');
+      setSelectedClaim(null);
+      await fetchClaims();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Failed to reassign appeal.');
+    }
+  };
+
+  const handleAppealDecision = async (decision: 'upheld' | 'overturned') => {
+    if (!selectedClaim) return;
+    const activeAppeal = (selectedClaim.appeals || []).find(
+      (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+    );
+    if (!activeAppeal) return;
+    const reason = window.prompt(
+      decision === 'overturned'
+        ? 'Reason for overturning the rejection and approving ownership:'
+        : 'Reason for upholding the original rejection:',
+      ''
+    );
+    if (reason === null) return;
+    if (reason.trim().length < 5) {
+      toast.error('Please enter a decision reason of at least 5 characters.');
+      return;
+    }
+    try {
+      await claimService.reviewAppeal(selectedClaim.id, activeAppeal.id, {
+        decision,
+        decision_reason: reason.trim(),
+      });
+      toast.success(`Appeal ${decision.toUpperCase()} successfully!`);
+      setSelectedClaim(null);
+      await fetchClaims();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Failed to decide appeal.');
     }
   };
 
@@ -138,7 +221,7 @@ export const ClaimManagementPage: React.FC = () => {
                     variant="outline" 
                     size="sm" 
                     className="border-white/30 text-[#F4EAD8] hover:bg-white/10 text-xs"
-                    onClick={() => setSelectedClaim(c)}
+                    onClick={() => handleInspectClaim(c)}
                   >
                     <FileText className="w-3.5 h-3.5 mr-1" />
                     <span>Inspect Evidence</span>
@@ -281,8 +364,11 @@ export const ClaimManagementPage: React.FC = () => {
                     {selectedClaim.answers && selectedClaim.answers.length > 0 ? (
                       <div className="space-y-2">
                         {selectedClaim.answers.map((a: any, i: number) => (
-                          <div key={i} className="p-3 rounded-xl bg-[#24151D]/60 border border-white/10">
-                            <p className="font-mono text-[#F4EAD8]">{a.answer_text}</p>
+                          <div key={a.id || i} className="p-3 rounded-xl bg-[#24151D]/60 border border-white/10">
+                            <span className="text-[10px] uppercase text-[#E9C68A] font-semibold block">
+                              {a.question_text || `Answer #${i + 1}`}
+                            </span>
+                            <p className="font-mono text-[#F4EAD8] mt-0.5">{a.answer_text}</p>
                           </div>
                         ))}
                       </div>
@@ -321,33 +407,118 @@ export const ClaimManagementPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {selectedClaim.status === 'appealed' && Array.isArray(selectedClaim.appeals) && selectedClaim.appeals.length > 0 && (
+                <div className="p-4 rounded-2xl bg-[#302333] border border-[#E9C68A]/40 space-y-2 text-[11px]">
+                  <span className="text-[10px] uppercase font-bold text-[#E9C68A] block">
+                    Appeal &amp; Original Rejection Snapshot
+                  </span>
+                  <p>
+                    <strong className="text-[#F4EAD8]">Original Rejection:</strong>{' '}
+                    {selectedClaim.appeals[0].original_rejection_reason || selectedClaim.rejection_reason || 'Not recorded'}
+                  </p>
+                  <p>
+                    <strong className="text-[#F4EAD8]">Appeal Reason:</strong>{' '}
+                    {selectedClaim.appeals[0].appeal_reason}
+                  </p>
+                  {officers.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2">
+                      <select
+                        value={reassignOfficerId}
+                        onChange={(e) => setReassignOfficerId(e.target.value)}
+                        className="rounded-xl bg-[#24151D] border border-[#E9C68A]/40 px-3 py-1.5 text-xs text-[#F4EAD8]"
+                      >
+                        <option value="">Select independent officer...</option>
+                        {officers.map((off: any) => (
+                          <option key={off.id} value={off.id}>
+                            {off.name} ({off.badge_number})
+                          </option>
+                        ))}
+                      </select>
+                      <Button variant="outline" size="sm" onClick={handleReassignAppeal} disabled={!reassignOfficerId}>
+                        Reassign Appeal
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {showHistory && (
+                <div className="pt-3 border-t border-white/10 space-y-2">
+                  <span className="text-[10px] uppercase font-bold text-[#E9C68A] block">
+                    Chronological Verification History
+                  </span>
+                  {loadingHistory ? (
+                    <p className="italic text-[#DCC5A3]/70">Loading verification history...</p>
+                  ) : historyEntries.length === 0 ? (
+                    <p className="italic text-[#DCC5A3]/70">No verification events recorded.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {historyEntries.map((entry) => (
+                        <div key={entry.id} className="p-2.5 rounded-xl bg-[#24151D]/60 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <div>
+                            <span className="font-semibold text-[#F4EAD8]">{entry.label}</span>
+                            <span className="text-[#DCC5A3]/70"> • {entry.actor_label}</span>
+                            {entry.new_status && (
+                              <span className="text-[#E9C68A] font-mono text-[10px]">
+                                {' '}({entry.old_status ? `${entry.old_status} → ` : ''}{entry.new_status})
+                              </span>
+                            )}
+                            {entry.reason && <p className="text-[#DCC5A3]/80 mt-0.5">{entry.reason}</p>}
+                          </div>
+                          <span className="text-[10px] text-[#DCC5A3]/60 shrink-0">
+                            {new Date(entry.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="pt-3 flex flex-wrap justify-end gap-2 border-t border-white/10">
+              <Button variant="outline" size="sm" onClick={handleToggleHistory}>
+                <Clock className="w-3.5 h-3.5 mr-1" />
+                <span>{showHistory ? 'Hide History' : 'Verification History'}</span>
+              </Button>
               <Button variant="outline" size="sm" onClick={() => setSelectedClaim(null)}>
                 Close
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => handleDecision(selectedClaim.id, 'more_evidence_required')}
-              >
-                Request More Evidence
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={() => handleDecision(selectedClaim.id, 'rejected')}
-              >
-                Reject Claim
-              </Button>
-              <Button 
-                variant="primary" 
-                size="sm" 
-                onClick={() => handleDecision(selectedClaim.id, 'approved')}
-              >
-                Approve Claim
-              </Button>
+              {selectedClaim.status === 'appealed' ? (
+                <>
+                  <Button variant="danger" size="sm" onClick={() => handleAppealDecision('upheld')}>
+                    Uphold Rejection
+                  </Button>
+                  <Button variant="primary" size="sm" onClick={() => handleAppealDecision('overturned')}>
+                    Overturn &amp; Approve
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleDecision(selectedClaim.id, 'more_evidence_required')}
+                  >
+                    Request More Evidence
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={() => handleDecision(selectedClaim.id, 'rejected')}
+                  >
+                    Reject Claim
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => handleDecision(selectedClaim.id, 'approved')}
+                  >
+                    Approve Claim
+                  </Button>
+                </>
+              )}
             </div>
           </div>
         </div>

@@ -9,6 +9,22 @@ export interface CategoryOption {
   icon?: string | null;
 }
 
+export interface VerificationQuestionTemplate {
+  key: string;
+  category_key: string;
+  question_text: string;
+  display_order: number;
+}
+
+export interface VerificationQuestionItem {
+  id: string;
+  report_id: string;
+  question_text: string;
+  display_order: number;
+  is_active: boolean;
+  source_template_key?: string | null;
+}
+
 function extractUploadErrorMessage(err: any): string {
   if (err?.response?.status === 401) {
     return 'Authentication session expired. Please sign in again and retry uploading photographs.';
@@ -115,6 +131,52 @@ export const reportService = {
   getCategories: async (): Promise<CategoryOption[]> => {
     const response = await api.get<CategoryOption[]>('/categories');
     return Array.isArray(response.data) ? response.data : [];
+  },
+
+  getQuestionTemplates: async (params: {
+    category_id?: string;
+    subcategory_id?: string;
+    category_slug?: string;
+  }): Promise<VerificationQuestionTemplate[]> => {
+    const response = await api.get<VerificationQuestionTemplate[]>('/categories/question-templates', {
+      params,
+    });
+    return Array.isArray(response.data) ? response.data : [];
+  },
+
+  getReportQuestions: async (
+    reportId: string,
+    includeInactive: boolean = false
+  ): Promise<VerificationQuestionItem[]> => {
+    const response = await api.get<VerificationQuestionItem[]>(
+      `/reports/${reportId}/verification-questions`,
+      { params: includeInactive ? { include_inactive: true } : undefined }
+    );
+    return Array.isArray(response.data) ? response.data : [];
+  },
+
+  addReportQuestion: async (
+    reportId: string,
+    questionText: string,
+    displayOrder: number = 100
+  ): Promise<VerificationQuestionItem> => {
+    const response = await api.post<VerificationQuestionItem>(
+      `/reports/${reportId}/verification-questions`,
+      { question_text: questionText, display_order: displayOrder }
+    );
+    return response.data;
+  },
+
+  updateReportQuestion: async (
+    reportId: string,
+    questionId: string,
+    payload: { question_text?: string; is_active?: boolean; display_order?: number }
+  ): Promise<VerificationQuestionItem> => {
+    const response = await api.patch<VerificationQuestionItem>(
+      `/reports/${reportId}/verification-questions/${questionId}`,
+      payload
+    );
+    return response.data;
   },
 
   resolveCategoryUuid: (selectedKey: string, liveCategories: CategoryOption[]): string => {

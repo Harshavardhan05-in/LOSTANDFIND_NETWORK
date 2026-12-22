@@ -5,13 +5,15 @@ FindNest Categories Endpoints.
 from __future__ import annotations
 
 import uuid
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models.category import Category
+from app.schemas.claim import VerificationQuestionTemplateResponse
+from app.services.verification_question_service import VerificationQuestionService
 
 router = APIRouter()
 
@@ -36,3 +38,22 @@ async def list_categories(db: AsyncSession = Depends(get_db)):
     )
     categories = res.scalars().all()
     return categories
+
+
+@router.get(
+    "/question-templates",
+    response_model=list[VerificationQuestionTemplateResponse],
+)
+async def list_category_question_templates(
+    category_id: uuid.UUID | None = Query(None),
+    subcategory_id: uuid.UUID | None = Query(None),
+    category_slug: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve reusable verification question templates for a category/subcategory."""
+    service = VerificationQuestionService(db)
+    return await service.get_templates_for_category(
+        category_id=category_id,
+        subcategory_id=subcategory_id,
+        category_slug=category_slug,
+    )

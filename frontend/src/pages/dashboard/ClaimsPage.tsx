@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Eye,
   FileText,
   Phone,
@@ -19,12 +20,13 @@ import { Select } from '@/components/ui/Select';
 import { Textarea } from '@/components/ui/Textarea';
 import { Input } from '@/components/ui/Input';
 import {
+  ClaimHistoryEntry,
   ClaimRecord,
   claimService,
   HandoverRecordItem,
   validateEvidenceFiles,
 } from '@/services/claim.service';
-import { reportService } from '@/services/report.service';
+import { reportService, VerificationQuestionItem } from '@/services/report.service';
 
 const EVIDENCE_TYPE_OPTIONS = [
   { value: 'ownership_proof', label: 'Ownership Proof & Serial Details' },
@@ -55,6 +57,8 @@ export const ClaimsPage: React.FC = () => {
   const [evidenceType, setEvidenceType] = useState('ownership_proof');
   const [claimFiles, setClaimFiles] = useState<File[]>([]);
   const [submittingClaim, setSubmittingClaim] = useState(false);
+  const [verificationQuestions, setVerificationQuestions] = useState<VerificationQuestionItem[]>([]);
+  const [questionAnswers, setQuestionAnswers] = useState<Record<string, string>>({});
 
   // Additional evidence submission per claim
   const [activeEvidenceClaimId, setActiveEvidenceClaimId] = useState<string | null>(null);
@@ -62,6 +66,17 @@ export const ClaimsPage: React.FC = () => {
   const [extraType, setExtraType] = useState('supporting_document');
   const [extraFiles, setExtraFiles] = useState<File[]>([]);
   const [submittingExtra, setSubmittingExtra] = useState(false);
+
+  // Appeal submission per rejected claim
+  const [activeAppealClaimId, setActiveAppealClaimId] = useState<string | null>(null);
+  const [appealReason, setAppealReason] = useState('');
+  const [appealFiles, setAppealFiles] = useState<File[]>([]);
+  const [submittingAppeal, setSubmittingAppeal] = useState(false);
+
+  // Verification history timeline per claim
+  const [openHistoryClaimId, setOpenHistoryClaimId] = useState<string | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<ClaimHistoryEntry[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   // Handover schedule draft per approved claim
   const [schedulingClaimId, setSchedulingClaimId] = useState<string | null>(null);
@@ -136,6 +151,23 @@ export const ClaimsPage: React.FC = () => {
     }
   }, [showClaimForm]);
 
+  useEffect(() => {
+    if (!showClaimForm || !selectedFoundId) {
+      setVerificationQuestions([]);
+      setQuestionAnswers({});
+      return;
+    }
+    reportService
+      .getReportQuestions(selectedFoundId)
+      .then((qs) => {
+        setVerificationQuestions(qs);
+        setQuestionAnswers({});
+      })
+      .catch(() => {
+        setVerificationQuestions([]);
+      });
+  }, [showClaimForm, selectedFoundId]);
+
   const handleOpenPrivateFile = async (fileUrl: string) => {
     try {
       const { objectUrl } = await claimService.fetchPrivateEvidenceBlobUrl(fileUrl);
@@ -146,7 +178,7 @@ export const ClaimsPage: React.FC = () => {
     }
   };
 
-  const handleClaimFileSelection = (files: FileList | null, target: 'initial' | 'extra') => {
+  const handleClaimFileSelection = (files: FileList | null, target: 'initial' | 'extra' | 'appeal') => {
     if (!files) return;
     const selected = Array.from(files);
     const err = validateEvidenceFiles(selected);
@@ -156,8 +188,10 @@ export const ClaimsPage: React.FC = () => {
     }
     if (target === 'initial') {
       setClaimFiles(selected);
-    } else {
+    } else if (target === 'extra') {
       setExtraFiles(selected);
+    } else {
+      setAppealFiles(selected);
     }
   };
 
@@ -171,6 +205,9 @@ export const ClaimsPage: React.FC = () => {
       toast.error('Please provide meaningful confidential ownership clues or serial details.');
       return;
     }
+    const preparedAnswers = verificationQuestions
+      .map((q) => ({ question_id: q.id, answer_text: (questionAnswers[q.id] || '').trim() }))
+      .filter((a) => a.answer_text.length > 0);
     setSubmittingClaim(true);
     try {
       await claimService.submitClaimWithEvidence({
@@ -179,17 +216,61 @@ export const ClaimsPage: React.FC = () => {
         match_id: initialMatchId || undefined,
         ownership_clues: ownershipClues.trim(),
         evidence_type: evidenceType,
+        answers: preparedAnswers,
         files: claimFiles,
       });
       toast.success('Ownership claim and private evidence submitted for Security Officer review.');
       setOwnershipClues('');
       setClaimFiles([]);
+      setQuestionAnswers({});
       setShowClaimForm(false);
       await loadClaimsAndHandovers();
     } catch (err: any) {
       toast.error(err?.response?.data?.detail || err?.message || 'Failed to submit ownership claim.');
     } finally {
       setSubmittingClaim(false);
+    }
+  };
+
+  const handleSubmitAppeal = async (claimId: string) => {
+    if (appealReason.trim().length < 10) {
+      toast.error('Please provide an appeal explanation of at least 10 characters.');
+      return;
+    }
+    setSubmittingAppeal(true);
+    try {
+      await claimService.submitAppeal(claimId, {
+        appeal_reason: appealReason.trim(),
+        files: appealFiles,
+      });
+      toast.success('Appeal submitted for independent second-level review.');
+      setActiveAppealClaimId(null);
+      setAppealReason('');
+      setAppealFiles([]);
+      await loadClaimsAndHandovers();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || err?.message || 'Failed to submit appeal.');
+    } finally {
+      setSubmittingAppeal(false);
+    }
+  };
+
+  const handleToggleHistory = async (claimId: string) => {
+    if (openHistoryClaimId === claimId) {
+      setOpenHistoryClaimId(null);
+      setHistoryEntries([]);
+      return;
+    }
+    setOpenHistoryClaimId(claimId);
+    setLoadingHistory(true);
+    try {
+      const page = await claimService.getClaimHistory(claimId, { page: 1, page_size: 50 });
+      setHistoryEntries(page.items || []);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Unable to load verification history.');
+      setHistoryEntries([]);
+    } finally {
+      setLoadingHistory(false);
     }
   };
 
@@ -263,6 +344,8 @@ export const ClaimsPage: React.FC = () => {
         return { variant: 'warning' as const, label: 'MORE EVIDENCE REQUIRED' };
       case 'rejected':
         return { variant: 'danger' as const, label: 'REJECTED' };
+      case 'appealed':
+        return { variant: 'warning' as const, label: 'APPEALED — SECOND REVIEW' };
       case 'disputed':
         return { variant: 'danger' as const, label: 'DISPUTED' };
       default:
@@ -393,6 +476,32 @@ export const ClaimsPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {verificationQuestions.length > 0 && (
+            <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#E9C68A]/30 space-y-3">
+              <div>
+                <p className="text-xs font-bold text-[#E9C68A] uppercase tracking-wider">
+                  Category Verification Questions
+                </p>
+                <p className="text-[11px] text-[#DCC5A3]/75">
+                  Answer these questions independently based on your knowledge of the item.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {verificationQuestions.map((q) => (
+                  <Input
+                    key={q.id}
+                    label={q.question_text}
+                    placeholder="Enter your answer..."
+                    value={questionAnswers[q.id] || ''}
+                    onChange={(e) =>
+                      setQuestionAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
+                    }
+                  />
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-3 pt-2">
             <Button
@@ -615,6 +724,89 @@ export const ClaimsPage: React.FC = () => {
                   </div>
                 )}
 
+                {/* Appeal Controls for Rejected Claims */}
+                {claim.can_appeal && (
+                  <div className="p-5 rounded-2xl bg-[#24151D]/75 border border-[#E9C68A]/40 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-bold text-[#E9C68A] uppercase tracking-wider">
+                          Disagree With This Rejection?
+                        </p>
+                        <p className="text-xs text-[#DCC5A3]/80 mt-0.5">
+                          Submit an appeal with your explanation and any extra proof for independent second-level review.
+                        </p>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="border-[#E9C68A]/40 text-[#E9C68A] text-xs font-bold shrink-0"
+                        onClick={() =>
+                          setActiveAppealClaimId((prev) => (prev === claim.id ? null : claim.id))
+                        }
+                      >
+                        {activeAppealClaimId === claim.id ? 'Close Appeal Form' : 'Appeal Decision'}
+                      </Button>
+                    </div>
+
+                    {activeAppealClaimId === claim.id && (
+                      <div className="space-y-3 pt-2 border-t border-white/10">
+                        <Textarea
+                          label="Appeal Explanation *"
+                          rows={3}
+                          placeholder="Explain why the original rejection should be reconsidered by a second-level reviewer..."
+                          value={appealReason}
+                          onChange={(e) => setAppealReason(e.target.value)}
+                        />
+                        <input
+                          type="file"
+                          multiple
+                          accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+                          onChange={(e) => handleClaimFileSelection(e.target.files, 'appeal')}
+                          className="block w-full text-xs text-[#DCC5A3] file:mr-3 file:py-1.5 file:px-3 file:rounded-xl file:border file:border-[#E9C68A]/40 file:bg-[#351C2B] file:text-[#E9C68A] file:font-semibold"
+                        />
+                        {appealFiles.length > 0 && (
+                          <p className="text-[11px] text-[#E9C68A]">
+                            Selected: {appealFiles.map((f) => f.name).join(', ')}
+                          </p>
+                        )}
+                        <div className="flex justify-end">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            isLoading={submittingAppeal}
+                            onClick={() => handleSubmitAppeal(claim.id)}
+                            className="text-xs font-bold"
+                          >
+                            Submit Appeal
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Appeal Status Summary */}
+                {claim.appeals && claim.appeals.length > 0 && (
+                  <div className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#E9C68A]/30 text-xs space-y-1.5">
+                    <span className="text-[10px] uppercase font-bold text-[#E9C68A] block">
+                      Appeal Status: {claim.appeals[0].status.replace(/_/g, ' ').toUpperCase()}
+                    </span>
+                    {claim.appeals[0].original_rejection_reason && (
+                      <p className="text-[#DCC5A3]/80">
+                        Original Rejection: {claim.appeals[0].original_rejection_reason}
+                      </p>
+                    )}
+                    {claim.appeals[0].appeal_reason && (
+                      <p className="text-[#F4EAD8]">Your Appeal: {claim.appeals[0].appeal_reason}</p>
+                    )}
+                    {claim.appeals[0].decision_reason && (
+                      <p className="text-[#E9C68A]">
+                        Second-Level Decision: {claim.appeals[0].decision_reason}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {/* Submitted Evidence History */}
                 {(claim.evidence.length > 0 || claim.answers.length > 0) && (
                   <div className="space-y-2 text-xs">
@@ -624,7 +816,9 @@ export const ClaimsPage: React.FC = () => {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {claim.answers.map((ans) => (
                         <div key={ans.id} className="p-3 rounded-xl bg-[#24151D]/50 border border-white/10">
-                          <span className="text-[10px] uppercase text-[#E9C68A] font-semibold block">Owner Clue</span>
+                          <span className="text-[10px] uppercase text-[#E9C68A] font-semibold block">
+                            {ans.question_text || 'Owner Clue'}
+                          </span>
                           <p className="text-[#F4EAD8] mt-0.5">{ans.answer_text}</p>
                         </div>
                       ))}
@@ -731,12 +925,59 @@ export const ClaimsPage: React.FC = () => {
                     </p>
                   </div>
 
-                  <Link to="/dashboard/messages">
-                    <Button variant="outline" size="sm" className="border-white/30 text-[#F4EAD8] hover:bg-white/10 text-xs">
-                      Supervised Handover Chat
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleToggleHistory(claim.id)}
+                      className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                    >
+                      <Clock className="w-3.5 h-3.5 mr-1" />
+                      <span>{openHistoryClaimId === claim.id ? 'Hide History' : 'Verification History'}</span>
                     </Button>
-                  </Link>
+                    <Link to="/dashboard/messages">
+                      <Button variant="outline" size="sm" className="border-white/30 text-[#F4EAD8] hover:bg-white/10 text-xs">
+                        Supervised Handover Chat
+                      </Button>
+                    </Link>
+                  </div>
                 </div>
+
+                {openHistoryClaimId === claim.id && (
+                  <div className="pt-3 border-t border-white/10 space-y-2 text-xs">
+                    <p className="text-[10px] uppercase font-bold text-[#E9C68A] tracking-wider">
+                      Chronological Verification Timeline
+                    </p>
+                    {loadingHistory ? (
+                      <p className="text-[#DCC5A3]/70 italic">Loading history...</p>
+                    ) : historyEntries.length === 0 ? (
+                      <p className="text-[#DCC5A3]/70 italic">No verification events recorded yet.</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {historyEntries.map((entry) => (
+                          <div key={entry.id} className="p-2.5 rounded-xl bg-[#24151D]/50 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                            <div>
+                              <span className="font-semibold text-[#F4EAD8]">{entry.label}</span>
+                              <span className="text-[#DCC5A3]/70"> • {entry.actor_label}</span>
+                              {entry.new_status && (
+                                <span className="text-[#E9C68A] font-mono text-[10px]">
+                                  {' '}
+                                  ({entry.old_status ? `${entry.old_status} → ` : ''}{entry.new_status})
+                                </span>
+                              )}
+                              {entry.reason && (
+                                <p className="text-[#DCC5A3]/80 text-[11px] mt-0.5">{entry.reason}</p>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-[#DCC5A3]/60 shrink-0">
+                              {new Date(entry.created_at).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })

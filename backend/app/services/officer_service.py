@@ -211,11 +211,13 @@ class OfficerService:
             )
 
         previous_officer_id = claim.assigned_officer_id
+        old_status = claim.status.value if hasattr(claim.status, "value") else str(claim.status)
 
         # Update claim assigned officer
         claim.assigned_officer_id = officer_id
         if claim.status == ClaimStatus.PENDING:
             claim.status = ClaimStatus.UNDER_REVIEW
+        new_status = claim.status.value if hasattr(claim.status, "value") else str(claim.status)
 
         # Record assignment
         assignment_res = await db.execute(
@@ -239,6 +241,38 @@ class OfficerService:
             assignment.notes = notes
 
         await db.flush()
+
+        from app.services.audit_service import AuditService
+
+        await AuditService.log_action(
+            db=db,
+            user_id=assigner.id,
+            action="claim_officer_assigned",
+            resource_type="claim",
+            resource_id=claim.id,
+            old_values={
+                "status": old_status,
+                "assigned_officer_id": str(previous_officer_id) if previous_officer_id else None,
+            },
+            new_values={
+                "status": new_status,
+                "assigned_officer_id": str(officer_id),
+            },
+            reason=notes or "Officer assigned for claim review",
+            commit=False,
+        )
+        if old_status != new_status and new_status == ClaimStatus.UNDER_REVIEW.value:
+            await AuditService.log_action(
+                db=db,
+                user_id=assigner.id,
+                action="claim_review_started",
+                resource_type="claim",
+                resource_id=claim.id,
+                old_values={"status": old_status},
+                new_values={"status": new_status},
+                reason="Review started upon officer assignment",
+                commit=False,
+            )
 
         # Keep officer active case counters synchronized
         for uid in {previous_officer_id, officer_id}:

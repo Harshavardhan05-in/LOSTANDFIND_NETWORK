@@ -18,10 +18,16 @@ from app.core.deps import get_current_user, get_optional_user
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
 from app.models.report import ReportPhotograph, ReportStatus, ReportType
 from app.models.user import User, UserRole
+from app.schemas.claim import (
+    VerificationQuestionCreate,
+    VerificationQuestionResponse,
+    VerificationQuestionUpdate,
+)
 from app.schemas.common import MessageResponse, PaginatedResponse
 from app.schemas.report import ReportContactResponse, ReportCreate, ReportResponse, ReportUpdate
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
+from app.services.verification_question_service import VerificationQuestionService
 
 router = APIRouter()
 
@@ -114,6 +120,69 @@ async def get_report_contact(
     """Retrieve private reporter contact number strictly for the report owner or authorized staff."""
     service = ReportService(db)
     return await service.get_report_contact(report_id, current_user)
+
+
+@router.get(
+    "/{report_id}/verification-questions",
+    response_model=list[VerificationQuestionResponse],
+)
+async def list_report_verification_questions(
+    report_id: uuid.UUID,
+    include_inactive: bool = Query(False),
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List active category/custom verification questions for a Found report (no expected answers)."""
+    service = VerificationQuestionService(db)
+    return await service.list_report_questions(
+        report_id=report_id,
+        include_inactive=include_inactive,
+        current_user=current_user,
+    )
+
+
+@router.post(
+    "/{report_id}/verification-questions",
+    response_model=VerificationQuestionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_report_verification_question(
+    report_id: uuid.UUID,
+    payload: VerificationQuestionCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allow a Found report owner (or Super Admin) to add a custom verification question."""
+    service = VerificationQuestionService(db)
+    return await service.create_custom_question(
+        report_id=report_id,
+        user=current_user,
+        question_text=payload.question_text,
+        display_order=payload.display_order,
+    )
+
+
+@router.patch(
+    "/{report_id}/verification-questions/{question_id}",
+    response_model=VerificationQuestionResponse,
+)
+async def update_report_verification_question(
+    report_id: uuid.UUID,
+    question_id: uuid.UUID,
+    payload: VerificationQuestionUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allow a Found report owner (or Super Admin) to update or deactivate a question before claims lock it."""
+    service = VerificationQuestionService(db)
+    return await service.update_question(
+        report_id=report_id,
+        question_id=question_id,
+        user=current_user,
+        question_text=payload.question_text,
+        is_active=payload.is_active,
+        display_order=payload.display_order,
+    )
 
 
 @router.get("/{report_id}", response_model=ReportResponse)

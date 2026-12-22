@@ -6,7 +6,7 @@ from app.models.organization import Organization
 from app.models.category import Category
 from app.models.report import Report, ReportPhotograph, PrivateItemDetail
 from app.models.match import AIMatch, MatchEvidence, ImageEmbedding, TextEmbedding
-from app.models.claim import Claim, ClaimEvidence, VerificationQuestion, VerificationAnswer
+from app.models.claim import Claim, ClaimAppeal, ClaimEvidence, VerificationQuestion, VerificationAnswer
 from app.models.message import Conversation, Message, MessageAttachment
 from app.models.notification import Notification
 from app.models.handover import HandoverRecord, RecoveryRecord
@@ -35,6 +35,7 @@ __all__ = [
     "ImageEmbedding",
     "TextEmbedding",
     "Claim",
+    "ClaimAppeal",
     "ClaimEvidence",
     "VerificationQuestion",
     "VerificationAnswer",
