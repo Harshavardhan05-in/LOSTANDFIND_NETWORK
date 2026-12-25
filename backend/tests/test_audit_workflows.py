@@ -409,8 +409,17 @@ async def test_workflow_d_user_suspension_and_access_enforcement(
     assert unsuspend_res.status_code == 200, unsuspend_res.text
     assert unsuspend_res.json()["status"] == "active"
 
-    # 4. User access is restored
-    restored_res = await client.get("/api/v1/users/me", headers=user_headers)
+    # 4. Pre-suspension token remains revoked (401), while a freshly issued session restores access (200)
+    revoked_res = await client.get("/api/v1/users/me", headers=user_headers)
+    assert revoked_res.status_code == 401, revoked_res.text
+
+    await db_session.refresh(target_user)
+    fresh_token = create_access_token(
+        target_user.id, extra_claims={"tv": int(target_user.token_version or 0)}
+    )
+    restored_res = await client.get(
+        "/api/v1/users/me", headers={"Authorization": f"Bearer {fresh_token}"}
+    )
     assert restored_res.status_code == 200, restored_res.text
 
 

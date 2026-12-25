@@ -370,3 +370,19 @@ test('resolveCategoryUuid resolves valid categories and throws on unknown or bla
   );
   assert.throws(() => reportService.resolveCategoryUuid('', live), /Please select an item category/i);
 });
+
+test('canClaimReport allows only FOUND reports owned by a different user', async () => {
+  const { canClaimReport, getIneligibleClaimReason } = await import('../src/lib/claimEligibility');
+
+  assert.equal(canClaimReport({ type: 'found', user_id: 'u-finder' }, 'u-claimant'), true);
+  assert.equal(getIneligibleClaimReason({ type: 'found', user_id: 'u-finder' }, 'u-claimant'), null);
+
+  // FOUND report + report owner = unavailable
+  assert.equal(canClaimReport({ type: 'found', user_id: 'u-claimant' }, 'u-claimant'), false);
+  assert.match(getIneligibleClaimReason({ type: 'found', user_id: 'u-claimant' }, 'u-claimant') || '', /cannot claim a report that you created/i);
+
+  // LOST report + any user = unavailable
+  assert.equal(canClaimReport({ type: 'lost', user_id: 'u-other' }, 'u-claimant'), false);
+  assert.equal(canClaimReport({ type: 'lost', user_id: 'u-claimant' }, 'u-claimant'), false);
+  assert.match(getIneligibleClaimReason({ type: 'lost', user_id: 'u-other' }, 'u-claimant') || '', /Only Found item reports/i);
+});

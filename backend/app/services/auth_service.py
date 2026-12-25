@@ -93,12 +93,13 @@ class AuthService:
         return new_user
 
     async def create_tokens(self, user: User) -> dict:
-        """Generate JWT access & refresh tokens."""
+        """Generate JWT access & refresh tokens bound to user.token_version."""
+        tv = int(getattr(user, "token_version", 0) or 0)
         access_token = create_access_token(
             subject=str(user.id),
-            extra_claims={"email": user.email, "role": user.role.value},
+            extra_claims={"email": user.email, "role": user.role.value, "tv": tv},
         )
-        refresh_token = create_refresh_token(subject=str(user.id))
+        refresh_token = create_refresh_token(subject=str(user.id), extra_claims={"tv": tv})
 
         return {
             "access_token": access_token,
@@ -127,5 +128,8 @@ class AuthService:
 
         if not user or user.status != AccountStatus.ACTIVE:
             raise UnauthorizedError("User account is inactive or not found.")
+
+        if int(payload.get("tv", 0)) != int(getattr(user, "token_version", 0) or 0):
+            raise UnauthorizedError("Refresh token has been revoked.")
 
         return await self.create_tokens(user)

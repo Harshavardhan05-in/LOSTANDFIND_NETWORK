@@ -7,10 +7,13 @@ import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, resolveIm
 import { api } from '@/services/api';
 import { CategoryOption, reportService } from '@/services/report.service';
 import { resolveDiscoverCategoryFilter } from '@/lib/categoryFilter';
+import { canClaimReport } from '@/lib/claimEligibility';
+import { useAuthStore } from '@/stores/authStore';
 import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 
 export const DiscoverPage: React.FC = () => {
+  const { user } = useAuthStore();
   const [query, setQuery] = useState('');
   const [type, setType] = useState('all');
   const [category, setCategory] = useState('all');
@@ -289,18 +292,27 @@ export const DiscoverPage: React.FC = () => {
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>Zero-Knowledge Protected</span>
                     </span>
-                    <Link
-                      to={
-                        item.type === 'found'
-                          ? `/dashboard/claims?found_report_id=${encodeURIComponent(item.id)}`
-                          : `/dashboard/matches`
-                      }
-                    >
-                      <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
-                        <span>{item.type === 'found' ? 'Claim Item' : 'Match Item'}</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </Button>
-                    </Link>
+                    {item.type === 'found' ? (
+                      canClaimReport(item, user?.id) ? (
+                        <Link to={`/dashboard/claims?found_report_id=${encodeURIComponent(item.id)}`}>
+                          <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
+                            <span>Claim Item</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </Button>
+                        </Link>
+                      ) : (
+                        <Badge variant="gold" className="text-[10px] font-semibold">
+                          Your Report
+                        </Badge>
+                      )
+                    ) : (
+                      <Link to="/dashboard/matches">
+                        <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
+                          <span>Match Item</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </Button>
+                      </Link>
+                    )}
                   </div>
                 </div>
               );

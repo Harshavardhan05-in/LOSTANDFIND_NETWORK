@@ -81,6 +81,12 @@ class User(TimestampMixin, Base):
     must_change_password: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Relationships
     profile: Mapped[UserProfile | None] = relationship(

@@ -56,6 +56,9 @@ import { FinancePage } from '@/pages/admin/FinancePage';
 import { AnalyticsPage } from '@/pages/admin/AnalyticsPage';
 import { AuditLogPage } from '@/pages/admin/AuditLogPage';
 import { PlatformSettingsPage } from '@/pages/admin/PlatformSettingsPage';
+import { VerificationManagementPage } from '@/pages/admin/VerificationManagementPage';
+import { RecordManagementPage } from '@/pages/admin/RecordManagementPage';
+import { DeletedRecordsPage } from '@/pages/admin/DeletedRecordsPage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -148,6 +151,9 @@ export const App: React.FC = () => {
               <Route path="users" element={<UserManagementPage />} />
               <Route path="reports" element={<ReportManagementPage />} />
               <Route path="claims" element={<ClaimManagementPage />} />
+              <Route path="verification" element={<VerificationManagementPage />} />
+              <Route path="records" element={<RecordManagementPage />} />
+              <Route path="deleted" element={<DeletedRecordsPage />} />
               <Route path="officers" element={<OfficerManagementPage />} />
               <Route path="ai-monitoring" element={<AIMonitoringPage />} />
               <Route path="finance" element={<FinancePage />} />

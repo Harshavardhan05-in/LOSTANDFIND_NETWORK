@@ -403,61 +403,86 @@ class ClaimService:
             reporter_contact=reporter_contact,
         )
 
-    async def submit_claim(self, claimant_id: uuid.UUID, payload: ClaimCreate) -> ClaimResponse:
-        """Submit an ownership verification claim against a found report."""
-        # 1. Fetch lost and found reports
-        lost_stmt = select(Report).where(Report.id == payload.lost_report_id)
-        found_stmt = select(Report).where(Report.id == payload.found_report_id)
+    async def _validate_claim_eligibility(
+        self,
+        claimant_id: uuid.UUID,
+        lost_report_id: uuid.UUID,
+        found_report_id: uuid.UUID,
+        match_id: uuid.UUID | None = None,
+    ) -> tuple[Report, Report, AIMatch | None]:
+        """Enforce claim eligibility rules uniformly across all claim submission paths.
 
-        lost_res = await self.db.execute(lost_stmt)
-        found_res = await self.db.execute(found_stmt)
-
-        lost_report = lost_res.scalar_one_or_none()
-        found_report = found_res.scalar_one_or_none()
+        Rules:
+        - Target claimed report (`found_report_id`) must be a FOUND report.
+        - Linked claimant report (`lost_report_id`) must be a LOST report owned by claimant.
+        - A user can never claim a report they created (regardless of report type).
+        - Both reports must be active/submitted and no duplicate active claim may exist.
+        """
+        lost_report = (
+            await self.db.execute(select(Report).where(Report.id == lost_report_id))
+        ).scalar_one_or_none()
+        found_report = (
+            await self.db.execute(select(Report).where(Report.id == found_report_id))
+        ).scalar_one_or_none()
 
         if not lost_report or not found_report:
             raise NotFoundError("Lost or found report not found.")
 
-        if lost_report.type != ReportType.LOST or found_report.type != ReportType.FOUND:
-            raise ValidationError("Claims must link a Lost report to a Found report.")
+        # Never allow claiming a report the user created (applies to any report type)
+        if found_report.user_id == claimant_id:
+            raise ForbiddenError("You cannot claim a report that you created.")
+
+        if found_report.type != ReportType.FOUND:
+            raise ValidationError(
+                "Only Found item reports can be claimed. Lost item reports cannot be claimed directly."
+            )
+
+        if lost_report.type != ReportType.LOST:
+            raise ValidationError("Claims must link your Lost item report to a Found item report.")
 
         eligible_statuses = [ReportStatus.ACTIVE, ReportStatus.SUBMITTED]
         if lost_report.status not in eligible_statuses or found_report.status not in eligible_statuses:
             raise ValidationError("Both Lost and Found reports must be active to submit a claim.")
 
-        # Claimant must be the owner of the lost report
         if lost_report.user_id != claimant_id:
-            raise ForbiddenError("You can only submit claims for reports you submitted.")
+            raise ForbiddenError("You can only submit claims using a Lost report you submitted.")
 
-        # Prevent claiming own found report
-        if found_report.user_id == claimant_id:
-            raise ValidationError("You cannot claim an item you reported finding.")
-
-        # Prevent duplicate active claim for the same report pair by this claimant
-        dup_claim_res = await self.db.execute(
-            select(Claim).where(
-                Claim.claimant_id == claimant_id,
-                Claim.lost_report_id == payload.lost_report_id,
-                Claim.found_report_id == payload.found_report_id,
-                Claim.status.notin_([ClaimStatus.REJECTED, ClaimStatus.CANCELLED]),
+        dup_claim = (
+            await self.db.execute(
+                select(Claim).where(
+                    Claim.claimant_id == claimant_id,
+                    Claim.lost_report_id == lost_report_id,
+                    Claim.found_report_id == found_report_id,
+                    Claim.status.notin_([ClaimStatus.REJECTED, ClaimStatus.CANCELLED]),
+                )
             )
-        )
-        if dup_claim_res.scalars().first():
+        ).scalars().first()
+        if dup_claim:
             raise ValidationError("An active claim already exists for this report pair.")
 
-        # Validate match_id ownership/pairing if provided
         match_obj = None
-        if payload.match_id:
-            match_stmt = select(AIMatch).where(AIMatch.id == payload.match_id)
-            match_res = await self.db.execute(match_stmt)
-            match_obj = match_res.scalar_one_or_none()
+        if match_id:
+            match_obj = (
+                await self.db.execute(select(AIMatch).where(AIMatch.id == match_id))
+            ).scalar_one_or_none()
             if not match_obj:
                 raise NotFoundError("Referenced match record not found.")
             if (
-                match_obj.lost_report_id != payload.lost_report_id
-                or match_obj.found_report_id != payload.found_report_id
+                match_obj.lost_report_id != lost_report_id
+                or match_obj.found_report_id != found_report_id
             ):
                 raise ValidationError("Referenced match does not correspond to the submitted reports.")
+
+        return lost_report, found_report, match_obj
+
+    async def submit_claim(self, claimant_id: uuid.UUID, payload: ClaimCreate) -> ClaimResponse:
+        """Submit an ownership verification claim against a found report."""
+        _, _, match_obj = await self._validate_claim_eligibility(
+            claimant_id=claimant_id,
+            lost_report_id=payload.lost_report_id,
+            found_report_id=payload.found_report_id,
+            match_id=payload.match_id,
+        )
 
         # Validate verification answer question IDs and external evidence URLs before persisting
         await self._validate_verification_answers(payload.found_report_id, payload.answers)
@@ -541,6 +566,14 @@ class ClaimService:
         uploaded_files: list[tuple[bytes, str]],
     ) -> ClaimResponse:
         """Create an ownership claim together with securely stored initial proof files."""
+        # Enforce claim eligibility rules BEFORE checking optional content or saving any binary files
+        _, _, match_obj = await self._validate_claim_eligibility(
+            claimant_id=claimant_id,
+            lost_report_id=lost_report_id,
+            found_report_id=found_report_id,
+            match_id=match_id,
+        )
+
         clean_clues = ownership_clues.strip() if ownership_clues else ""
         if not clean_clues and not uploaded_files and not answers:
             raise ValidationError(
@@ -551,68 +584,6 @@ class ClaimService:
             raise ValidationError(
                 f"Cannot upload more than {settings.MAX_PHOTOS_PER_REPORT} evidence files at once."
             )
-
-        # Reuse submit_claim validations inside the transaction by constructing initial ClaimCreate
-        initial_evidence: list[ClaimEvidenceCreate] = []
-        if clean_clues and not uploaded_files:
-            initial_evidence.append(
-                ClaimEvidenceCreate(
-                    evidence_type=evidence_type or "ownership_proof",
-                    description=clean_clues,
-                )
-            )
-
-        # Validate reports, ownership, duplicate claims, and answers first before storing files
-        claim_payload = ClaimCreate(
-            lost_report_id=lost_report_id,
-            found_report_id=found_report_id,
-            match_id=match_id,
-            evidence=initial_evidence,
-            answers=answers,
-        )
-        # Validate report constraints cleanly before saving any binary files
-        lost_report = (
-            await self.db.execute(select(Report).where(Report.id == lost_report_id))
-        ).scalar_one_or_none()
-        found_report = (
-            await self.db.execute(select(Report).where(Report.id == found_report_id))
-        ).scalar_one_or_none()
-        if not lost_report or not found_report:
-            raise NotFoundError("Lost or found report not found.")
-        if lost_report.type != ReportType.LOST or found_report.type != ReportType.FOUND:
-            raise ValidationError("Claims must link a Lost report to a Found report.")
-        eligible_statuses = [ReportStatus.ACTIVE, ReportStatus.SUBMITTED]
-        if lost_report.status not in eligible_statuses or found_report.status not in eligible_statuses:
-            raise ValidationError("Both Lost and Found reports must be active to submit a claim.")
-        if lost_report.user_id != claimant_id:
-            raise ForbiddenError("You can only submit claims for reports you submitted.")
-        if found_report.user_id == claimant_id:
-            raise ValidationError("You cannot claim an item you reported finding.")
-        dup_claim = (
-            await self.db.execute(
-                select(Claim).where(
-                    Claim.claimant_id == claimant_id,
-                    Claim.lost_report_id == lost_report_id,
-                    Claim.found_report_id == found_report_id,
-                    Claim.status.notin_([ClaimStatus.REJECTED, ClaimStatus.CANCELLED]),
-                )
-            )
-        ).scalars().first()
-        if dup_claim:
-            raise ValidationError("An active claim already exists for this report pair.")
-
-        match_obj = None
-        if match_id:
-            match_obj = (
-                await self.db.execute(select(AIMatch).where(AIMatch.id == match_id))
-            ).scalar_one_or_none()
-            if not match_obj:
-                raise NotFoundError("Referenced match record not found.")
-            if (
-                match_obj.lost_report_id != lost_report_id
-                or match_obj.found_report_id != found_report_id
-            ):
-                raise ValidationError("Referenced match does not correspond to the submitted reports.")
 
         await self._validate_verification_answers(found_report_id, answers)
 

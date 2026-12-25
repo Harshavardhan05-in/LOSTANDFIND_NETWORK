@@ -55,20 +55,67 @@ class AdminActionRequest(BaseModel):
 
 
 class AuditLogResponse(BaseModel):
-    """Audit log inspection record."""
+    """Audit log inspection record with actor identity, outcome, correlation ID, and hash chain."""
 
     id: uuid.UUID
     user_id: uuid.UUID | None = None
+    actor_email: str | None = None
+    actor_name: str | None = None
+    actor_role: str | None = None
     action: str
     resource_type: str
     resource_id: uuid.UUID | None = None
+    entity_label: str | None = None
+    outcome: str = "SUCCESS"
+    request_id: str | None = None
     old_values: dict | None = None
     new_values: dict | None = None
     ip_address: str | None = None
+    user_agent: str | None = None
     reason: str | None = None
+    prev_hash: str | None = None
+    entry_hash: str | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AuditReasonRequest(BaseModel):
+    """Mandatory reason payload for sensitive administrative actions."""
+
+    reason: str = Field(..., min_length=5, max_length=1000)
+
+
+class AdminDeleteRequest(BaseModel):
+    """Payload for recoverable or permanent record/user deletion."""
+
+    reason: str = Field(..., min_length=5, max_length=1000)
+    permanent: bool = False
+    force: bool = False
+    confirm_super_admin_delete: bool = False
+
+
+class AdminBulkDeleteRequest(BaseModel):
+    """Explicitly confirmed bulk deletion request across selected record IDs."""
+
+    record_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=50)
+    reason: str = Field(..., min_length=5, max_length=1000)
+    permanent: bool = False
+    force: bool = False
+    confirm: bool = False
+
+
+class AdminRestoreRequest(BaseModel):
+    """Optional reason when restoring a soft-deleted record or account."""
+
+    reason: str = Field(default="Restored by Super Admin", min_length=3, max_length=1000)
+
+
+class AdminPermanentDeleteRequest(BaseModel):
+    """Explicitly confirmed permanent purge of a recoverable archive record."""
+
+    reason: str = Field(..., min_length=5, max_length=1000)
+    confirm_permanent: bool = False
 
 
 class OfficerAssignmentResponse(BaseModel):

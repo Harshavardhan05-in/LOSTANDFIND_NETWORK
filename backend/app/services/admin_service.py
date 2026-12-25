@@ -183,6 +183,24 @@ class AdminService:
                     detail="Super Admins cannot suspend or deactivate their own account.",
                 )
 
+        # Protect the last active Super Admin from demotion/suspension
+        if target.role == UserRole.SUPER_ADMIN and (
+            (payload.role is not None and payload.role != UserRole.SUPER_ADMIN)
+            or (payload.status is not None and payload.status != AccountStatus.ACTIVE)
+        ):
+            other_sa_count = await db.scalar(
+                select(func.count(User.id)).where(
+                    User.role == UserRole.SUPER_ADMIN,
+                    User.status == AccountStatus.ACTIVE,
+                    User.id != target.id,
+                )
+            )
+            if not other_sa_count:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Cannot demote or deactivate the last active Super Admin account.",
+                )
+
         old_values = {
             "role": target.role.value if hasattr(target.role, "value") else str(target.role),
             "status": target.status.value if hasattr(target.status, "value") else str(target.status),
@@ -190,10 +208,17 @@ class AdminService:
             "phone_verified": target.phone_verified,
         }
 
+        status_changed = payload.status is not None and payload.status != target.status
         if payload.role is not None:
             target.role = payload.role
         if payload.status is not None:
             target.status = payload.status
+            if payload.status == AccountStatus.DELETED:
+                target.deleted_at = datetime.now(timezone.utc)
+            elif payload.status == AccountStatus.ACTIVE:
+                target.deleted_at = None
+        if status_changed:
+            target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
         if payload.email_verified is not None:
             target.email_verified = payload.email_verified
         if payload.phone_verified is not None:

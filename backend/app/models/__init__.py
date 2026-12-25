@@ -15,7 +15,7 @@ from app.models.payment import PaymentRecord, Refund
 from app.models.dispute import Dispute
 from app.models.officer import OfficerAssignment
 from app.models.support import SupportTicket, TicketResponse
-from app.models.audit import AuditLog
+from app.models.audit import AuditLog, DeletedRecord
 from app.models.search import SearchHistory, SavedSearch
 from app.models.job import BackgroundJob
 

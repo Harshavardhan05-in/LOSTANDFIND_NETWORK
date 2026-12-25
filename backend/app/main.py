@@ -76,8 +76,18 @@ register_exception_handlers(app)
 
 @app.middleware("http")
 async def add_security_headers(request, call_next):
-    """Add standard HTTP security hardening headers to all responses."""
-    response = await call_next(request)
+    """Attach correlation ID, request context, and HTTP security hardening headers."""
+    import uuid as _uuid
+    from app.core.request_context import clear_request_context, set_request_context
+
+    req_id = (request.headers.get("X-Request-ID") or "").strip()[:64] or str(_uuid.uuid4())
+    client_ip = request.client.host if request.client else None
+    set_request_context(request_id=req_id, client_ip=client_ip)
+    try:
+        response = await call_next(request)
+    finally:
+        clear_request_context()
+    response.headers["X-Request-ID"] = req_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"

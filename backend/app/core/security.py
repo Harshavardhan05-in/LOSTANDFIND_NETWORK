@@ -135,12 +135,14 @@ def create_access_token(
 def create_refresh_token(
     subject: str,
     expires_delta: timedelta | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Create a JWT refresh token.
 
     Args:
         subject: The token subject (typically user ID as string).
         expires_delta: Custom expiration time. Defaults to settings value.
+        extra_claims: Optional additional claims to embed (e.g. token_version).
 
     Returns:
         Encoded JWT string.
@@ -157,6 +159,8 @@ def create_refresh_token(
         "exp": expire,
         "type": "refresh",
     }
+    if extra_claims:
+        to_encode.update(extra_claims)
 
     return jwt.encode(
         to_encode,

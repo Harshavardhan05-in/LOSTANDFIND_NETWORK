@@ -750,13 +750,16 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     db_file = tmp_path / "alembic_override.db"
     local_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
 
-    # Seed minimal baseline tables so 20261222_01 and 20261222_02 run cleanly
+    # Seed minimal baseline tables so 20261222_01, 20261222_02, and 20261225_01 run cleanly
     con = sqlite3.connect(str(db_file))
     con.execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
     con.execute("CREATE TABLE reports (id TEXT PRIMARY KEY, status TEXT)")
     con.execute("CREATE TABLE claims (id TEXT PRIMARY KEY, status TEXT)")
     con.execute(
         "CREATE TABLE verification_questions (id TEXT PRIMARY KEY, report_id TEXT, question_text TEXT, display_order INTEGER)"
+    )
+    con.execute(
+        "CREATE TABLE audit_logs (id TEXT PRIMARY KEY, user_id TEXT, action TEXT, resource_type TEXT, resource_id TEXT, old_values TEXT, new_values TEXT, ip_address TEXT, user_agent TEXT, reason TEXT, created_at TEXT)"
     )
     con.commit()
     con.close()
@@ -774,14 +777,26 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     vq_cols = {r[1] for r in con.execute("PRAGMA table_info('verification_questions')").fetchall()}
     vq_idx = {r[1] for r in con.execute("PRAGMA index_list('verification_questions')").fetchall()}
     ca_idx = {r[1] for r in con.execute("PRAGMA index_list('claim_appeals')").fetchall()}
+    user_cols = {r[1] for r in con.execute("PRAGMA table_info('users')").fetchall()}
+    audit_cols = {r[1] for r in con.execute("PRAGMA table_info('audit_logs')").fetchall()}
     con.close()
 
-    assert version == "20261222_02_verify_improve"
+    assert version == "20261225_01_admin_control"
     assert len(version) <= 32
     assert "claim_appeals" in tables
+    assert "deleted_records" in tables
     assert {"is_active", "source_template_key"}.issubset(vq_cols)
+    assert {"token_version", "deleted_at"}.issubset(user_cols)
+    assert {"actor_email", "actor_name", "actor_role", "entity_label", "outcome", "request_id", "prev_hash", "entry_hash"}.issubset(audit_cols)
     assert "uq_verification_questions_report_template" in vq_idx
     assert "uq_claim_active_appeal" in ca_idx
+
+    command.downgrade(cfg, "20261222_02_verify_improve")
+    con = sqlite3.connect(str(db_file))
+    tables_mid = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    con.close()
+    assert "deleted_records" not in tables_mid
+    assert "claim_appeals" in tables_mid
 
     command.downgrade(cfg, "20261222_01_reporter_phone")
     con = sqlite3.connect(str(db_file))

@@ -1,7 +1,9 @@
 import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
+  ArchiveRestore,
   Compass,
+  Database,
   FileQuestion,
   FileSearch,
   Home,
@@ -65,11 +67,14 @@ export const Sidebar: React.FC = () => {
     { name: 'Users', to: '/admin/users', icon: Users },
     { name: 'Reports', to: '/admin/reports', icon: FileSearch },
     { name: 'Claims', to: '/admin/claims', icon: ShieldCheck },
+    { name: 'Verification', to: '/admin/verification', icon: ShieldCheck },
+    { name: 'Records', to: '/admin/records', icon: Database },
+    { name: 'Deleted & Recovery', to: '/admin/deleted', icon: ArchiveRestore },
     { name: 'Officers', to: '/admin/officers', icon: ShieldCheck },
     { name: 'AI Monitoring', to: '/admin/ai-monitoring', icon: Sparkles },
     { name: 'Finance', to: '/admin/finance', icon: Wallet },
     { name: 'Analytics', to: '/admin/analytics', icon: Compass },
-    { name: 'Audit Logs', to: '/admin/audit-logs', icon: FileQuestion },
+    { name: 'Activity History', to: '/admin/audit-logs', icon: FileQuestion },
     { name: 'Platform Settings', to: '/admin/settings', icon: Settings },
   ];
 

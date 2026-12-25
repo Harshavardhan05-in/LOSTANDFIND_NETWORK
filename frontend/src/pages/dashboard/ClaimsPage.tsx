@@ -27,6 +27,8 @@ import {
   validateEvidenceFiles,
 } from '@/services/claim.service';
 import { reportService, VerificationQuestionItem } from '@/services/report.service';
+import { canClaimReport, getIneligibleClaimReason } from '@/lib/claimEligibility';
+import { useAuthStore } from '@/stores/authStore';
 
 const EVIDENCE_TYPE_OPTIONS = [
   { value: 'ownership_proof', label: 'Ownership Proof & Serial Details' },
@@ -37,6 +39,7 @@ const EVIDENCE_TYPE_OPTIONS = [
 ];
 
 export const ClaimsPage: React.FC = () => {
+  const { user } = useAuthStore();
   const [searchParams] = useSearchParams();
   const initialFoundId = searchParams.get('found_report_id') || '';
   const initialLostId = searchParams.get('lost_report_id') || '';
@@ -53,6 +56,7 @@ export const ClaimsPage: React.FC = () => {
   const [foundReports, setFoundReports] = useState<any[]>([]);
   const [selectedLostId, setSelectedLostId] = useState(initialLostId);
   const [selectedFoundId, setSelectedFoundId] = useState(initialFoundId);
+  const [ineligibleWarning, setIneligibleWarning] = useState<string | null>(null);
   const [ownershipClues, setOwnershipClues] = useState('');
   const [evidenceType, setEvidenceType] = useState('ownership_proof');
   const [claimFiles, setClaimFiles] = useState<File[]>([]);
@@ -117,24 +121,42 @@ export const ClaimsPage: React.FC = () => {
       const myLost = (myRes.items || []).filter(
         (r: any) => r.type === 'lost' && (r.status === 'active' || r.status === 'submitted')
       );
-      const activeFound = [...(foundRes.items || [])];
+      const activeFound = (foundRes.items || []).filter((r: any) => canClaimReport(r, user?.id));
+      let nextWarning: string | null = null;
+      let validInitialFoundId = '';
 
-      if (initialFoundId && !activeFound.some((r: any) => r.id === initialFoundId)) {
-        try {
-          const target = await reportService.getReportById(initialFoundId);
-          if (target?.id) activeFound.unshift(target);
-        } catch {
-          // Ignore if report is unavailable
+      if (initialFoundId) {
+        const existingEligible = activeFound.find((r: any) => r.id === initialFoundId);
+        if (existingEligible) {
+          validInitialFoundId = existingEligible.id;
+        } else {
+          try {
+            const target = await reportService.getReportById(initialFoundId);
+            const reason = getIneligibleClaimReason(target, user?.id);
+            if (reason) {
+              nextWarning = reason;
+            } else if (target?.id) {
+              activeFound.unshift(target);
+              validInitialFoundId = target.id;
+            }
+          } catch {
+            nextWarning = 'Selected report is unavailable or cannot be claimed.';
+          }
         }
       }
 
+      setIneligibleWarning(nextWarning);
       setLostReports(myLost);
       setFoundReports(activeFound);
       if (!selectedLostId && myLost.length > 0) {
         setSelectedLostId(myLost[0].id);
       }
-      if (!selectedFoundId && activeFound.length > 0) {
+      if (initialFoundId && !validInitialFoundId) {
+        setSelectedFoundId(activeFound.length > 0 ? activeFound[0].id : '');
+      } else if (!selectedFoundId && activeFound.length > 0) {
         setSelectedFoundId(activeFound[0].id);
+      } else if (selectedFoundId && !activeFound.some((r: any) => r.id === selectedFoundId)) {
+        setSelectedFoundId(activeFound.length > 0 ? activeFound[0].id : '');
       }
     } catch {
       // Leave options empty cleanly
@@ -199,6 +221,12 @@ export const ClaimsPage: React.FC = () => {
     e.preventDefault();
     if (!selectedLostId || !selectedFoundId) {
       toast.error('Please select both your Lost Report and the matching Found Report.');
+      return;
+    }
+    const selectedFoundReport = foundReports.find((r) => r.id === selectedFoundId);
+    const eligibilityError = getIneligibleClaimReason(selectedFoundReport, user?.id);
+    if (eligibilityError) {
+      toast.error(eligibilityError);
       return;
     }
     if (ownershipClues.trim().length < 5) {
@@ -409,6 +437,13 @@ export const ClaimsPage: React.FC = () => {
               <X className="w-5 h-5" />
             </button>
           </div>
+
+          {ineligibleWarning && (
+            <div className="rounded-2xl border border-amber-400/50 bg-amber-950/40 px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+              <span>{ineligibleWarning}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <Select

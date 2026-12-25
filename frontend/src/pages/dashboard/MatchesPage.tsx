@@ -4,9 +4,12 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Link } from 'react-router-dom';
 import { api } from '@/services/api';
+import { canClaimReport } from '@/lib/claimEligibility';
+import { useAuthStore } from '@/stores/authStore';
 import toast from 'react-hot-toast';
 
 export const MatchesPage: React.FC = () => {
+  const { user } = useAuthStore();
   const [threshold, setThreshold] = useState(50);
   const [matches, setMatches] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -144,14 +147,20 @@ export const MatchesPage: React.FC = () => {
                       <XCircle className="w-3.5 h-3.5 mr-1" />
                       <span>Dismiss</span>
                     </Button>
-                    <Link
-                      to={`/dashboard/claims?lost_report_id=${encodeURIComponent(match.lost_report_id)}&found_report_id=${encodeURIComponent(match.found_report_id)}&match_id=${encodeURIComponent(match.id)}`}
-                    >
-                      <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
-                        <span>Submit Ownership Claim</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </Button>
-                    </Link>
+                    {canClaimReport(
+                      match.found_report || { type: 'found', user_id: undefined },
+                      user?.id
+                    ) &&
+                      (!match.lost_report?.user_id || !user?.id || match.lost_report.user_id === user.id) && (
+                        <Link
+                          to={`/dashboard/claims?lost_report_id=${encodeURIComponent(match.lost_report_id)}&found_report_id=${encodeURIComponent(match.found_report_id)}&match_id=${encodeURIComponent(match.id)}`}
+                        >
+                          <Button variant="primary" size="sm" className="font-bold flex items-center gap-1.5 text-xs">
+                            <span>Submit Ownership Claim</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </Button>
+                        </Link>
+                      )}
                   </div>
                 </div>
 
