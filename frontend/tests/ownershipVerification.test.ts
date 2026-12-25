@@ -348,3 +348,25 @@ test('category question templates, appeals, and verification history endpoints i
   const history = await claimService.getClaimHistory('claim-3');
   assert.equal(history.items[0].action, 'claim_submitted');
 });
+
+test('resolveCategoryUuid resolves valid categories and throws on unknown or blank keys', () => {
+  const live = [
+    { id: 'uuid-elec', name: 'Electronics', slug: 'electronics' },
+    { id: 'uuid-veh', name: 'Vehicles & Accessories', slug: 'vehicles-accessories' },
+    { id: 'uuid-cloth', name: 'Clothing & Accessories', slug: 'clothing-accessories' },
+  ];
+
+  assert.equal(reportService.resolveCategoryUuid('vehicles-accessories', live), 'uuid-veh');
+  assert.equal(reportService.resolveCategoryUuid('uuid-cloth', live), 'uuid-cloth');
+  assert.equal(reportService.resolveCategoryUuid('electronics', []), '00000000-0000-0000-0000-000000000001');
+
+  assert.throws(
+    () => reportService.resolveCategoryUuid('totally-unknown-category', live),
+    /Unknown item category/i
+  );
+  assert.throws(
+    () => reportService.resolveCategoryUuid('totally-unknown-category', []),
+    /Unknown item category/i
+  );
+  assert.throws(() => reportService.resolveCategoryUuid('', live), /Please select an item category/i);
+});

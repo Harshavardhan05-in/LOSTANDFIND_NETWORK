@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 try:
     from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 except ImportError:
@@ -23,6 +23,22 @@ except ImportError:
 # Project roots
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+# Known placeholder/default secrets that must never be used in production.
+_INSECURE_SECRET_KEYS: frozenset[str] = frozenset({
+    "",
+    "change-me-in-production-super-secret-key",
+})
+_INSECURE_JWT_SECRET_KEYS: frozenset[str] = frozenset({
+    "",
+    "jwt-super-secret-key-change-me",
+})
+_INSECURE_ADMIN_PASSWORDS: frozenset[str] = frozenset({
+    "",
+    "Admin@1234",
+    "CHANGE_ME_IMMEDIATELY",
+})
 
 
 class Settings(BaseSettings):
@@ -72,6 +88,8 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     # ── Admin Bootstrap ──────────────────────────────────────────────────
+    # Note: bootstrap.py reads INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD.
+    # ADMIN_EMAIL / ADMIN_PASSWORD are kept only for backward compatibility with older configs.
     ADMIN_EMAIL: str = "gurunathkamashwith@gmail.com"
     ADMIN_PASSWORD: str = "Admin@1234"
     INITIAL_ADMIN_EMAIL: str = "gurunathkamashwith@gmail.com"
@@ -190,6 +208,41 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return [t.strip() for t in v.split(",") if t.strip()]
         return v
+
+    @property
+    def is_production(self) -> bool:
+        """Return True when either APP_ENV or ENVIRONMENT indicates production."""
+        return (
+            (self.APP_ENV or "").strip().lower() == "production"
+            or (self.ENVIRONMENT or "").strip().lower() == "production"
+        )
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> Settings:
+        """Reject missing, weak, or default secrets when running in production (never prints values)."""
+        if not self.is_production:
+            return self
+
+        problems: list[str] = []
+        secret_key = (self.SECRET_KEY or "").strip()
+        if secret_key in _INSECURE_SECRET_KEYS or len(secret_key) < 32:
+            problems.append("SECRET_KEY (must be a non-default secret of at least 32 characters)")
+
+        jwt_secret = (self.JWT_SECRET_KEY or "").strip()
+        if jwt_secret in _INSECURE_JWT_SECRET_KEYS or len(jwt_secret) < 32:
+            problems.append("JWT_SECRET_KEY (must be a non-default secret of at least 32 characters)")
+
+        init_admin_pw = (self.INITIAL_ADMIN_PASSWORD or "").strip()
+        if init_admin_pw in _INSECURE_ADMIN_PASSWORDS or len(init_admin_pw) < 8:
+            problems.append(
+                "INITIAL_ADMIN_PASSWORD (must be a non-default password of at least 8 characters)"
+            )
+
+        if problems:
+            raise ValueError(
+                "Insecure or missing production configuration: " + "; ".join(problems)
+            )
+        return self
 
 
 # Singleton settings instance

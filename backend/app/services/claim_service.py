@@ -12,6 +12,7 @@ import logging
 import math
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -109,6 +110,21 @@ class ClaimService:
             selectinload(Claim.found_report).selectinload(Report.photographs),
             selectinload(Claim.found_report).selectinload(Report.user),
         )
+
+    @staticmethod
+    def _validate_external_evidence_url(raw_url: str | None) -> str | None:
+        """Allow only HTTPS URLs with a valid hostname for client-supplied external evidence links."""
+        if raw_url is None:
+            return None
+        cleaned = raw_url.strip()
+        if not cleaned:
+            return None
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValidationError(
+                "External evidence URLs must use the https:// scheme and include a valid host."
+            )
+        return cleaned
 
     @staticmethod
     def _get_active_appeal(claim: Claim) -> ClaimAppeal | None:
@@ -368,7 +384,7 @@ class ClaimService:
             claimant_id=claim.claimant_id,
             match_id=claim.match_id,
             status=claim.status,
-            assigned_officer_id=claim.assigned_officer_id,
+            assigned_officer_id=claim.assigned_officer_id if effective_staff else None,
             officer_notes=claim.officer_notes if (effective_staff or is_claimant) else None,
             admin_notes=claim.admin_notes if effective_staff else None,
             rejection_reason=claim.rejection_reason if (effective_staff or is_claimant) else None,
@@ -443,8 +459,11 @@ class ClaimService:
             ):
                 raise ValidationError("Referenced match does not correspond to the submitted reports.")
 
-        # Validate verification answer question IDs belong to the found report and are active
+        # Validate verification answer question IDs and external evidence URLs before persisting
         await self._validate_verification_answers(payload.found_report_id, payload.answers)
+        validated_evidence_urls = [
+            self._validate_external_evidence_url(ev.file_url) for ev in payload.evidence
+        ]
 
         # Create Claim
         claim = Claim(
@@ -458,12 +477,12 @@ class ClaimService:
         await self.db.flush()
 
         # Add evidence line items (ignore client-supplied file_path to prevent arbitrary path injection)
-        for ev in payload.evidence:
+        for ev, safe_url in zip(payload.evidence, validated_evidence_urls):
             evidence_item = ClaimEvidence(
                 claim_id=claim.id,
                 evidence_type=ev.evidence_type,
                 file_path=None,
-                file_url=ev.file_url,
+                file_url=safe_url,
                 description=ev.description,
             )
             self.db.add(evidence_item)
@@ -607,83 +626,98 @@ class ClaimService:
         self.db.add(claim)
         await self.db.flush()
 
-        for file_bytes, filename in uploaded_files:
-            ev_id = uuid.uuid4()
-            stored = await run_in_threadpool(
-                StorageService.save_private_evidence,
-                file_bytes,
-                filename,
-                claim.id,
-                ev_id,
-            )
-            self.db.add(
-                ClaimEvidence(
-                    id=ev_id,
-                    claim_id=claim.id,
-                    evidence_type=evidence_type or "document",
-                    file_path=stored["file_path"],
-                    file_url=stored["file_url"],
-                    description=clean_clues or filename,
+        saved_file_paths: list[str] = []
+        try:
+            for file_bytes, filename in uploaded_files:
+                ev_id = uuid.uuid4()
+                stored = await run_in_threadpool(
+                    StorageService.save_private_evidence,
+                    file_bytes,
+                    filename,
+                    claim.id,
+                    ev_id,
                 )
-            )
-
-        if clean_clues and not uploaded_files:
-            self.db.add(
-                ClaimEvidence(
-                    claim_id=claim.id,
-                    evidence_type=evidence_type or "ownership_proof",
-                    description=clean_clues,
+                saved_file_paths.append(stored["file_path"])
+                self.db.add(
+                    ClaimEvidence(
+                        id=ev_id,
+                        claim_id=claim.id,
+                        evidence_type=evidence_type or "document",
+                        file_path=stored["file_path"],
+                        file_url=stored["file_url"],
+                        description=clean_clues or filename,
+                    )
                 )
-            )
 
-        for ans in answers:
-            self.db.add(
-                VerificationAnswer(
-                    question_id=ans.question_id,
-                    claim_id=claim.id,
-                    answer_text=ans.answer_text,
+            if clean_clues and not uploaded_files:
+                self.db.add(
+                    ClaimEvidence(
+                        claim_id=claim.id,
+                        evidence_type=evidence_type or "ownership_proof",
+                        description=clean_clues,
+                    )
                 )
-            )
 
-        if match_obj:
-            match_obj.status = MatchStatus.CLAIMED
+            for ans in answers:
+                self.db.add(
+                    VerificationAnswer(
+                        question_id=ans.question_id,
+                        claim_id=claim.id,
+                        answer_text=ans.answer_text,
+                    )
+                )
 
-        await AuditService.log_action(
-            db=self.db,
-            user_id=claimant_id,
-            action="claim_submitted",
-            resource_type="claim",
-            resource_id=claim.id,
-            new_values={
-                "status": ClaimStatus.PENDING.value,
-                "lost_report_id": str(lost_report_id),
-                "found_report_id": str(found_report_id),
-                "files_count": len(uploaded_files),
-                "answers_count": len(answers),
-            },
-            commit=False,
-        )
-        if uploaded_files:
+            if match_obj:
+                match_obj.status = MatchStatus.CLAIMED
+
             await AuditService.log_action(
                 db=self.db,
                 user_id=claimant_id,
-                action="claim_evidence_uploaded",
+                action="claim_submitted",
                 resource_type="claim",
                 resource_id=claim.id,
-                new_values={"files_count": len(uploaded_files)},
+                new_values={
+                    "status": ClaimStatus.PENDING.value,
+                    "lost_report_id": str(lost_report_id),
+                    "found_report_id": str(found_report_id),
+                    "files_count": len(uploaded_files),
+                    "answers_count": len(answers),
+                },
                 commit=False,
             )
-        if answers:
-            await AuditService.log_action(
-                db=self.db,
-                user_id=claimant_id,
-                action="claim_verification_answers_submitted",
-                resource_type="claim",
-                resource_id=claim.id,
-                new_values={"answers_count": len(answers)},
-                commit=False,
-            )
-        await self.db.commit()
+            if uploaded_files:
+                await AuditService.log_action(
+                    db=self.db,
+                    user_id=claimant_id,
+                    action="claim_evidence_uploaded",
+                    resource_type="claim",
+                    resource_id=claim.id,
+                    new_values={"files_count": len(uploaded_files)},
+                    commit=False,
+                )
+            if answers:
+                await AuditService.log_action(
+                    db=self.db,
+                    user_id=claimant_id,
+                    action="claim_verification_answers_submitted",
+                    resource_type="claim",
+                    resource_id=claim.id,
+                    new_values={"answers_count": len(answers)},
+                    commit=False,
+                )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            for file_path in saved_file_paths:
+                try:
+                    await run_in_threadpool(StorageService.delete_private_evidence_file, file_path)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up private claim evidence file %s after error: %s",
+                        file_path,
+                        cleanup_exc,
+                    )
+            raise
         return await self.get_claim_by_id(claim.id, current_user_id=claimant_id, is_staff=False)
 
     async def submit_additional_evidence(
@@ -720,63 +754,78 @@ class ClaimService:
 
         await self._validate_verification_answers(claim.found_report_id, answers)
 
-        for file_bytes, filename in uploaded_files:
-            ev_id = uuid.uuid4()
-            stored = await run_in_threadpool(
-                StorageService.save_private_evidence,
-                file_bytes,
-                filename,
-                claim.id,
-                ev_id,
-            )
-            self.db.add(
-                ClaimEvidence(
-                    id=ev_id,
-                    claim_id=claim.id,
-                    evidence_type=evidence_type or "additional_proof",
-                    file_path=stored["file_path"],
-                    file_url=stored["file_url"],
-                    description=clean_desc or filename,
+        saved_file_paths: list[str] = []
+        try:
+            for file_bytes, filename in uploaded_files:
+                ev_id = uuid.uuid4()
+                stored = await run_in_threadpool(
+                    StorageService.save_private_evidence,
+                    file_bytes,
+                    filename,
+                    claim.id,
+                    ev_id,
                 )
-            )
-
-        if clean_desc and not uploaded_files:
-            self.db.add(
-                ClaimEvidence(
-                    claim_id=claim.id,
-                    evidence_type=evidence_type or "additional_proof",
-                    description=clean_desc,
+                saved_file_paths.append(stored["file_path"])
+                self.db.add(
+                    ClaimEvidence(
+                        id=ev_id,
+                        claim_id=claim.id,
+                        evidence_type=evidence_type or "additional_proof",
+                        file_path=stored["file_path"],
+                        file_url=stored["file_url"],
+                        description=clean_desc or filename,
+                    )
                 )
-            )
 
-        for ans in answers:
-            self.db.add(
-                VerificationAnswer(
-                    question_id=ans.question_id,
-                    claim_id=claim.id,
-                    answer_text=ans.answer_text,
+            if clean_desc and not uploaded_files:
+                self.db.add(
+                    ClaimEvidence(
+                        claim_id=claim.id,
+                        evidence_type=evidence_type or "additional_proof",
+                        description=clean_desc,
+                    )
                 )
+
+            for ans in answers:
+                self.db.add(
+                    VerificationAnswer(
+                        question_id=ans.question_id,
+                        claim_id=claim.id,
+                        answer_text=ans.answer_text,
+                    )
+                )
+
+            old_status = claim.status.value
+            claim.status = ClaimStatus.UNDER_REVIEW
+
+            await AuditService.log_action(
+                db=self.db,
+                user_id=claimant.id,
+                action="claim_additional_evidence_submitted",
+                resource_type="claim",
+                resource_id=claim.id,
+                old_values={"status": old_status},
+                new_values={
+                    "status": ClaimStatus.UNDER_REVIEW.value,
+                    "files_count": len(uploaded_files),
+                    "answers_count": len(answers),
+                },
+                commit=False,
             )
 
-        old_status = claim.status.value
-        claim.status = ClaimStatus.UNDER_REVIEW
-
-        await AuditService.log_action(
-            db=self.db,
-            user_id=claimant.id,
-            action="claim_additional_evidence_submitted",
-            resource_type="claim",
-            resource_id=claim.id,
-            old_values={"status": old_status},
-            new_values={
-                "status": ClaimStatus.UNDER_REVIEW.value,
-                "files_count": len(uploaded_files),
-                "answers_count": len(answers),
-            },
-            commit=False,
-        )
-
-        await self.db.commit()
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            for file_path in saved_file_paths:
+                try:
+                    await run_in_threadpool(StorageService.delete_private_evidence_file, file_path)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up private additional evidence file %s after error: %s",
+                        file_path,
+                        cleanup_exc,
+                    )
+            raise
         return await self.get_claim_by_id(claim.id, current_user_id=claimant.id, is_staff=False)
 
     async def get_evidence_file(
@@ -919,11 +968,20 @@ class ClaimService:
                 ClaimAppeal.assigned_reviewer_id == user_id,
                 ClaimAppeal.status.in_([AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value]),
             )
+            unassigned_appeal_subq = select(ClaimAppeal.claim_id).where(
+                ClaimAppeal.assigned_reviewer_id.is_(None),
+                ClaimAppeal.status.in_([AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value]),
+                or_(
+                    ClaimAppeal.original_reviewer_id.is_(None),
+                    ClaimAppeal.original_reviewer_id != user_id,
+                ),
+            )
             query = query.outerjoin(Report, Claim.found_report_id == Report.id).where(
                 or_(
                     Claim.assigned_officer_id == user_id,
                     Claim.assigned_officer_id.is_(None),
                     Claim.id.in_(appeal_subq),
+                    Claim.id.in_(unassigned_appeal_subq),
                     Claim.claimant_id == user_id,
                     Report.user_id == user_id,
                 )

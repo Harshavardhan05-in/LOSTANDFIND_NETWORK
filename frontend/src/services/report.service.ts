@@ -180,21 +180,28 @@ export const reportService = {
   },
 
   resolveCategoryUuid: (selectedKey: string, liveCategories: CategoryOption[]): string => {
+    const normalized = (selectedKey || '').trim().toLowerCase();
+    if (!normalized) {
+      throw new Error('Please select an item category.');
+    }
     if (liveCategories.length > 0) {
-      const normalized = selectedKey.toLowerCase();
-      const firstToken = normalized.split('-')[0];
       const exact = liveCategories.find(
-        (c) => c.id === selectedKey || c.slug.toLowerCase() === normalized
+        (c) => c.id.toLowerCase() === normalized || c.slug.toLowerCase() === normalized
       );
       if (exact) return exact.id;
+      const firstToken = normalized.split('-')[0];
       const partial = liveCategories.find(
         (c) =>
           c.slug.toLowerCase().includes(firstToken) ||
           c.name.toLowerCase().includes(firstToken)
       );
       if (partial) return partial.id;
-      return liveCategories[0].id;
+      throw new Error(`Unknown item category "${selectedKey}". Please select a valid category.`);
     }
-    return CATEGORY_UUID_MAP[selectedKey] || '00000000-0000-0000-0000-000000000001';
+    const staticUuid = CATEGORY_UUID_MAP[normalized];
+    if (!staticUuid) {
+      throw new Error(`Unknown item category "${selectedKey}". Please select a valid category.`);
+    }
+    return staticUuid;
   },
 };

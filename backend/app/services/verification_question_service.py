@@ -188,6 +188,7 @@ CATEGORY_QUESTION_TEMPLATES: dict[str, list[QuestionTemplate]] = {
 }
 
 # Explicit category/subcategory slug mappings take precedence over token matching.
+# Covers every top-level frontend category slug from frontend/src/lib/constants.ts.
 _EXPLICIT_SLUG_TO_BUCKET: dict[str, str] = {
     "electronics": "electronics",
     "mobile-phone": "electronics",
@@ -199,31 +200,40 @@ _EXPLICIT_SLUG_TO_BUCKET: dict[str, str] = {
     "tablets": "electronics",
     "keyboard": "electronics",
     "keyboards": "electronics",
+    "earphones": "electronics",
     "bags": "bags",
     "bags-luggage": "bags",
     "wallets": "wallets",
     "wallet": "wallets",
+    "wallets-money": "wallets",
     "documents": "documents",
+    "documents-ids": "documents",
     "id-cards": "documents",
     "jewellery": "jewellery",
     "jewelry": "jewellery",
+    "jewellery-watches": "jewellery",
     "solid-gold-coins": "jewellery",
     "gold-coins": "jewellery",
     "clothing": "clothing",
+    "clothing-accessories": "clothing",
     "bridal-wear": "clothing",
+    "eyewear": "clothing",
     "keys": "keys",
     "books": "books",
     "books-stationery": "books",
     "vehicles": "vehicles",
+    "vehicles-accessories": "vehicles",
+    "other": "default",
 }
 
 # Exact word-token mappings (avoids substring collisions like "id" in "video"/"kids"/"solid"/"bridal" or "key" in "keyboard").
 _EXACT_TOKEN_TO_BUCKET: tuple[tuple[frozenset[str], str], ...] = (
     (frozenset({
         "electronic", "electronics", "phone", "phones", "mobile", "mobiles", "smartphone", "smartphones",
-        "laptop", "laptops", "tablet", "tablets", "earbud", "earbuds", "headphone", "headphones",
-        "camera", "cameras", "charger", "chargers", "gadget", "gadgets", "keyboard", "keyboards",
-        "mouse", "powerbank", "smartwatch", "airpods", "speaker", "speakers", "usb", "pendrive",
+        "laptop", "laptops", "tablet", "tablets", "earbud", "earbuds", "earphone", "earphones",
+        "headphone", "headphones", "camera", "cameras", "charger", "chargers", "gadget", "gadgets",
+        "keyboard", "keyboards", "mouse", "powerbank", "smartwatch", "airpods", "speaker", "speakers",
+        "usb", "pendrive",
     }), "electronics"),
     (frozenset({
         "bag", "bags", "luggage", "backpack", "backpacks", "purse", "purses",
@@ -243,7 +253,7 @@ _EXACT_TOKEN_TO_BUCKET: tuple[tuple[frozenset[str], str], ...] = (
     }), "jewellery"),
     (frozenset({
         "cloth", "clothes", "clothing", "apparel", "wear", "jacket", "jackets", "shirt", "shirts",
-        "shoe", "shoes", "glasses", "spectacle", "spectacles", "sunglass", "sunglasses",
+        "shoe", "shoes", "glasses", "spectacle", "spectacles", "sunglass", "sunglasses", "eyewear",
         "accessory", "accessories", "umbrella", "umbrellas", "scarf", "coat", "dress", "saree",
         "kurta", "bridal", "hat", "cap", "belt",
     }), "clothing"),

@@ -16,7 +16,7 @@ from app.models.claim import Claim, ClaimStatus
 from app.models.handover import HandoverRecord, HandoverStatus
 from app.models.officer import AssignmentStatus, OfficerAssignment
 from app.models.report import Report, ReportStatus
-from app.models.user import SecurityOfficerProfile, User, UserRole
+from app.models.user import AccountStatus, SecurityOfficerProfile, User, UserRole
 from app.schemas.admin import OfficerDutyUpdate
 
 
@@ -196,13 +196,23 @@ class OfficerService:
 
         officer_res = await db.execute(select(User).where(User.id == officer_id))
         target_officer = officer_res.scalar_one_or_none()
-        if not target_officer or target_officer.role not in (
+        if not target_officer:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target officer not found",
+            )
+        if target_officer.role not in (
             UserRole.SECURITY_OFFICER,
             UserRole.SUPER_ADMIN,
         ):
             raise HTTPException(
-                status_code=422,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Target assignee must be an accredited Security Officer or Super Admin",
+            )
+        if target_officer.status != AccountStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Target assignee account is not active.",
             )
 
         is_target_conflicted = (

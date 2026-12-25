@@ -45,22 +45,12 @@ class ReportService:
         if payload.event_date > date.today():
             raise ValidationError("Event date cannot be in the future.")
 
-        # Verify or resolve category
+        # Validate category against database records (never silently fall back or auto-create).
         cat_id = payload.category_id
-        # Check if valid UUID or slug
         cat_result = await self.db.execute(select(Category).where(Category.id == cat_id))
         category = cat_result.scalar_one_or_none()
         if not category:
-            # If not found by UUID, try lookup by slug or create a default category
-            cat_slug_result = await self.db.execute(select(Category).limit(1))
-            first_cat = cat_slug_result.scalar_one_or_none()
-            if first_cat:
-                cat_id = first_cat.id
-            else:
-                new_cat = Category(name="General", slug="general", icon="Package")
-                self.db.add(new_cat)
-                await self.db.flush()
-                cat_id = new_cat.id
+            raise ValidationError("Selected item category does not exist.")
 
         # Create report record
         report = Report(
