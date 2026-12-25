@@ -12,8 +12,51 @@ export interface ClaimEvidenceItem {
 export interface ClaimAnswerItem {
   id: string;
   question_id?: string | null;
+  question_text?: string | null;
   answer_text: string;
   is_correct?: boolean | null;
+}
+
+export interface ClaimAppealItem {
+  id: string;
+  claim_id: string;
+  appellant_id: string;
+  status: 'submitted' | 'under_review' | 'upheld' | 'overturned';
+  appeal_reason?: string | null;
+  original_status: string;
+  original_reviewer_id?: string | null;
+  original_rejection_reason?: string | null;
+  original_reviewed_at?: string | null;
+  assigned_reviewer_id?: string | null;
+  decided_by_id?: string | null;
+  decision_reason?: string | null;
+  decision_notes?: string | null;
+  submitted_at: string;
+  assigned_at?: string | null;
+  decided_at?: string | null;
+}
+
+export interface ClaimHistoryEntry {
+  id: string;
+  action: string;
+  label: string;
+  actor_label: string;
+  actor_id?: string | null;
+  old_status?: string | null;
+  new_status?: string | null;
+  reason?: string | null;
+  metadata?: Record<string, any> | null;
+  created_at: string;
+}
+
+export interface ClaimHistoryPage {
+  items: ClaimHistoryEntry[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_next: boolean;
+  has_prev: boolean;
 }
 
 export interface ClaimReportSummaryItem {
@@ -60,7 +103,7 @@ export interface ClaimRecord {
   found_report_id: string;
   claimant_id: string;
   match_id?: string | null;
-  status: 'pending' | 'under_review' | 'more_evidence_required' | 'approved' | 'rejected' | 'disputed' | 'resolved';
+  status: 'pending' | 'under_review' | 'more_evidence_required' | 'approved' | 'rejected' | 'appealed' | 'disputed' | 'resolved';
   assigned_officer_id?: string | null;
   officer_notes?: string | null;
   admin_notes?: string | null;
@@ -71,8 +114,10 @@ export interface ClaimRecord {
   resolved_at?: string | null;
   item_title?: string | null;
   handover_code?: string | null;
+  can_appeal?: boolean;
   evidence: ClaimEvidenceItem[];
   answers: ClaimAnswerItem[];
+  appeals?: ClaimAppealItem[];
   lost_report?: ClaimReportSummaryItem | null;
   found_report?: ClaimReportSummaryItem | null;
   reporter_contact?: ReporterContactDetails | null;
@@ -83,6 +128,13 @@ export interface SubmitClaimWithEvidenceInput {
   found_report_id: string;
   match_id?: string;
   ownership_clues: string;
+  evidence_type?: string;
+  answers?: Array<{ question_id: string; answer_text: string }>;
+  files?: File[];
+}
+
+export interface SubmitAppealInput {
+  appeal_reason: string;
   evidence_type?: string;
   files?: File[];
 }
@@ -177,6 +229,9 @@ export const claimService = {
     }
     formData.append('ownership_clues', input.ownership_clues);
     formData.append('evidence_type', input.evidence_type || 'ownership_proof');
+    if (input.answers && input.answers.length > 0) {
+      formData.append('answers_json', JSON.stringify(input.answers));
+    }
     files.forEach((file) => {
       formData.append('files', file);
     });
@@ -251,6 +306,61 @@ export const claimService = {
     const response = await api.post(`/handover/${handoverId}/confirm`, {
       notes: notes || 'Confirmed physical handover completion',
     });
+    return response.data;
+  },
+
+  submitAppeal: async (claimId: string, input: SubmitAppealInput): Promise<ClaimAppealItem> => {
+    const files = input.files || [];
+    const fileErr = validateEvidenceFiles(files);
+    if (fileErr) {
+      throw new Error(fileErr);
+    }
+    const formData = new FormData();
+    formData.append('appeal_reason', input.appeal_reason);
+    formData.append('evidence_type', input.evidence_type || 'appeal_evidence');
+    files.forEach((file) => {
+      formData.append('files', file);
+    });
+    const response = await api.post<ClaimAppealItem>(`/claims/${claimId}/appeal`, formData, {
+      timeout: MULTIPART_UPLOAD_TIMEOUT_MS,
+    });
+    return response.data;
+  },
+
+  getClaimAppeals: async (claimId: string): Promise<ClaimAppealItem[]> => {
+    const response = await api.get<ClaimAppealItem[]>(`/claims/${claimId}/appeals`);
+    return Array.isArray(response.data) ? response.data : [];
+  },
+
+  reassignAppeal: async (
+    claimId: string,
+    appealId: string,
+    payload: { reviewer_id: string; notes?: string }
+  ): Promise<ClaimAppealItem> => {
+    const response = await api.post<ClaimAppealItem>(
+      `/claims/${claimId}/appeals/${appealId}/reassign`,
+      payload
+    );
+    return response.data;
+  },
+
+  reviewAppeal: async (
+    claimId: string,
+    appealId: string,
+    payload: { decision: 'upheld' | 'overturned'; decision_reason: string; decision_notes?: string }
+  ): Promise<ClaimRecord> => {
+    const response = await api.post<ClaimRecord>(
+      `/claims/${claimId}/appeals/${appealId}/review`,
+      payload
+    );
+    return response.data;
+  },
+
+  getClaimHistory: async (
+    claimId: string,
+    params: { page?: number; page_size?: number } = { page: 1, page_size: 20 }
+  ): Promise<ClaimHistoryPage> => {
+    const response = await api.get<ClaimHistoryPage>(`/claims/${claimId}/history`, { params });
     return response.data;
   },
 };

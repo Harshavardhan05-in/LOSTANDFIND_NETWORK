@@ -15,10 +15,12 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -102,6 +104,14 @@ class Claim(TimestampMixin, Base):
     answers: Mapped[list[VerificationAnswer]] = relationship(
         "VerificationAnswer", back_populates="claim", cascade="all, delete-orphan", lazy="selectin", uselist=True
     )
+    appeals: Mapped[list[ClaimAppeal]] = relationship(
+        "ClaimAppeal",
+        back_populates="claim",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="ClaimAppeal.submitted_at.desc()",
+        uselist=True,
+    )
 
     def __repr__(self) -> str:
         return f"<Claim(id={self.id}, status={self.status})>"
@@ -151,6 +161,12 @@ class VerificationQuestion(Base):
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
     display_order: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    source_template_key: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -207,3 +223,78 @@ class VerificationAnswer(Base):
 
     def __repr__(self) -> str:
         return f"<VerificationAnswer(id={self.id}, correct={self.is_correct})>"
+
+
+class AppealStatus(str, enum.Enum):
+    """Lifecycle status of a claim appeal and second-level review."""
+
+    SUBMITTED = "submitted"
+    UNDER_REVIEW = "under_review"
+    UPHELD = "upheld"
+    OVERTURNED = "overturned"
+
+
+class ClaimAppeal(TimestampMixin, Base):
+    """Preserves original rejection snapshot and tracks independent second-level appeal review."""
+
+    __tablename__ = "claim_appeals"
+    __table_args__ = (
+        Index(
+            "uq_claim_active_appeal",
+            "claim_id",
+            unique=True,
+            postgresql_where=text("status IN ('submitted', 'under_review')"),
+            sqlite_where=text("status IN ('submitted', 'under_review')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid.uuid4
+    )
+    claim_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("claims.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    appellant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[AppealStatus] = mapped_column(
+        String(30), default=AppealStatus.SUBMITTED, nullable=False, index=True
+    )
+    appeal_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    original_status: Mapped[str] = mapped_column(
+        String(40), default=ClaimStatus.REJECTED.value, nullable=False
+    )
+    original_reviewer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    original_rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    original_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    assigned_reviewer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    decided_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decision_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    assigned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    # Relationships
+    claim: Mapped[Claim] = relationship("Claim", back_populates="appeals")
+    appellant: Mapped[object] = relationship("User", foreign_keys=[appellant_id])
+    original_reviewer: Mapped[object | None] = relationship("User", foreign_keys=[original_reviewer_id])
+    assigned_reviewer: Mapped[object | None] = relationship("User", foreign_keys=[assigned_reviewer_id])
+    decided_by: Mapped[object | None] = relationship("User", foreign_keys=[decided_by_id])
+
+    def __repr__(self) -> str:
+        return f"<ClaimAppeal(id={self.id}, claim_id={self.claim_id}, status={self.status})>"

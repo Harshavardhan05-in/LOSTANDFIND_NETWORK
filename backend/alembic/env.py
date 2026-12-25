@@ -26,9 +26,33 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+# Default placeholder URL from alembic.ini (used only to detect whether a caller explicitly overrode it).
+_INI_DEFAULT_URL = "postgresql+asyncpg://findnest:findnest_dev@localhost:5432/findnest"
+
+
+def _resolve_migration_url() -> str:
+    """Resolve Alembic target URL safely without exposing credentials.
+
+    Precedence:
+    1. Explicit `-x db_url=...` command-line override.
+    2. Explicit `config.set_main_option("sqlalchemy.url", ...)` when different from the ini default.
+    3. Application `settings.DATABASE_URL`.
+    """
+    x_args = context.get_x_argument(as_dictionary=True)
+    x_url = (x_args.get("db_url") or "").strip()
+    if x_url:
+        return x_url
+
+    configured_url = (config.get_main_option("sqlalchemy.url") or "").strip()
+    if configured_url and configured_url != _INI_DEFAULT_URL:
+        return configured_url
+
+    return settings.DATABASE_URL
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = settings.DATABASE_URL
+    url = _resolve_migration_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -52,7 +76,7 @@ async def run_async_migrations() -> None:
     and associate a connection with the context.
     """
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = settings.DATABASE_URL
+    configuration["sqlalchemy.url"] = _resolve_migration_url()
 
     connectable = async_engine_from_config(
         configuration,

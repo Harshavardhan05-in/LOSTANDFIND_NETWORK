@@ -193,7 +193,7 @@ class SupportService:
             )
             if not staff_res.scalar_one_or_none():
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Assigned user must be an active Security Officer or Super Admin",
                 )
             ticket.assigned_to = payload.assigned_to

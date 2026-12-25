@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/Badge';
 import { ImageUpload } from '@/components/ui/ImageUpload';
 import { CATEGORIES, INDIAN_STATES, TELANGANA_DISTRICTS, AP_DISTRICTS, MAX_IMAGES_PER_REPORT, resolveImageUrl } from '@/lib/constants';
 import { validateReporterPhone } from '@/lib/phoneValidation';
-import { CategoryOption, PhotoUploadPartialError, reportService } from '@/services/report.service';
+import { CategoryOption, PhotoUploadPartialError, reportService, VerificationQuestionTemplate } from '@/services/report.service';
 import { ReportPhotograph } from '@/types/report.types';
 import toast from 'react-hot-toast';
 
@@ -21,10 +21,15 @@ export const ReportFoundPage: React.FC = () => {
   const [createdReportId, setCreatedReportId] = useState<string | null>(null);
   const [uploadedPhotographs, setUploadedPhotographs] = useState<ReportPhotograph[]>([]);
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [questionSaveError, setQuestionSaveError] = useState<string | null>(null);
+  const [pendingQuestions, setPendingQuestions] = useState<string[]>([]);
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [privateDetailsError, setPrivateDetailsError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
   const [district, setDistrict] = useState('Hyderabad');
+  const [questionTemplates, setQuestionTemplates] = useState<VerificationQuestionTemplate[]>([]);
+  const [customQuestions, setCustomQuestions] = useState<string[]>([]);
+  const [newQuestionDraft, setNewQuestionDraft] = useState('');
 
   useEffect(() => {
     reportService.getCategories().then(setCategories).catch(() => {});
@@ -49,6 +54,27 @@ export const ReportFoundPage: React.FC = () => {
     confidential_clues: '',
   });
 
+  useEffect(() => {
+    reportService
+      .getQuestionTemplates({ category_slug: formData.category_id })
+      .then(setQuestionTemplates)
+      .catch(() => setQuestionTemplates([]));
+  }, [formData.category_id]);
+
+  const handleAddCustomQuestion = () => {
+    const cleaned = newQuestionDraft.trim();
+    if (cleaned.length < 5) {
+      toast.error('Custom question must be at least 5 characters.');
+      return;
+    }
+    if (customQuestions.length >= 5) {
+      toast.error('You can add up to 5 custom verification questions.');
+      return;
+    }
+    setCustomQuestions((prev) => [...prev, cleaned]);
+    setNewQuestionDraft('');
+  };
+
   const handleDeleteUploadedPhoto = async (photoId: string) => {
     if (!createdReportId) return;
     try {
@@ -64,15 +90,44 @@ export const ReportFoundPage: React.FC = () => {
     e.preventDefault();
     setLoading(true);
     setPhotoUploadError(null);
+    setQuestionSaveError(null);
     try {
       if (createdReportId) {
-        if (photos.length > 0) {
-          const updated = await reportService.uploadReportPhotos(createdReportId, photos);
-          setUploadedPhotographs(updated.photographs || []);
-          toast.success(`Uploaded ${photos.length} photograph(s) to your saved report!`);
-        } else {
-          toast.success('Saved report verified! Redirecting to your reports.');
+        let remainingFailedPhotos = false;
+        if (photos.length > 0 && photoUploadError) {
+          try {
+            const updated = await reportService.uploadReportPhotos(createdReportId, photos);
+            setUploadedPhotographs(updated.photographs || []);
+            setPhotos([]);
+          } catch (uploadErr: any) {
+            remainingFailedPhotos = true;
+            setPhotoUploadError(uploadErr.message || 'Photograph upload failed. Retry or remove failing files.');
+          }
         }
+
+        const questionsToSave = pendingQuestions.length > 0 ? pendingQuestions : [];
+        if (questionsToSave.length > 0) {
+          const results = await Promise.allSettled(
+            questionsToSave.map((qText, idx) =>
+              reportService.addReportQuestion(createdReportId, qText, 100 + idx)
+            )
+          );
+          const failed = questionsToSave.filter((_, idx) => results[idx].status === 'rejected');
+          setPendingQuestions(failed);
+          if (failed.length > 0) {
+            const msg = `${failed.length} custom verification question(s) could not be saved. Retry or continue to your reports.`;
+            setQuestionSaveError(msg);
+            toast.error(msg);
+            return;
+          }
+        }
+
+        if (remainingFailedPhotos) {
+          toast.error('Some photographs could not be uploaded. Please retry.');
+          return;
+        }
+
+        toast.success('Saved report verified! Redirecting to your reports.');
         navigate('/dashboard/my-reports');
         return;
       }
@@ -127,6 +182,22 @@ export const ReportFoundPage: React.FC = () => {
         photos
       );
       setUploadedPhotographs(created.photographs || []);
+      if (customQuestions.length > 0) {
+        const results = await Promise.allSettled(
+          customQuestions.map((qText, idx) =>
+            reportService.addReportQuestion(created.id, qText, 100 + idx)
+          )
+        );
+        const failed = customQuestions.filter((_, idx) => results[idx].status === 'rejected');
+        if (failed.length > 0) {
+          setCreatedReportId(created.id);
+          setPendingQuestions(failed);
+          const msg = `Found report saved, but ${failed.length} of ${customQuestions.length} custom verification question(s) failed to save. Click retry below or skip to your reports.`;
+          setQuestionSaveError(msg);
+          toast.error(msg);
+          return;
+        }
+      }
       toast.success(
         photos.length > 0
           ? `Found item reported with ${photos.length} photograph(s)! AI matching scan is running.`
@@ -138,6 +209,9 @@ export const ReportFoundPage: React.FC = () => {
         setCreatedReportId(err.report.id);
         setUploadedPhotographs(err.report.photographs || []);
         setPhotoUploadError(err.message);
+        if (customQuestions.length > 0) {
+          setPendingQuestions(customQuestions);
+        }
         toast.error(err.message);
       } else if (createdReportId) {
         const msg = err.message || 'Photograph upload failed. Retry or remove failing files.';
@@ -358,6 +432,66 @@ export const ReportFoundPage: React.FC = () => {
                 if (privateDetailsError) setPrivateDetailsError(null);
               }}
             />
+
+            <div className="pt-4 border-t border-[#9C5263]/40 space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-[#E9C68A]">
+                  Category Verification Questions (Auto-attached for Claimants)
+                </p>
+                <p className="text-[11px] text-[#DCC5A3]/70">
+                  Do not include answers in questions. Claimants will answer these independently when filing a claim.
+                </p>
+              </div>
+              {questionTemplates.length > 0 && (
+                <ul className="space-y-1.5 text-[11px] text-[#DCC5A3]/85">
+                  {questionTemplates.map((t) => (
+                    <li key={t.key} className="p-2.5 rounded-xl bg-[#24151D]/50 border border-white/10">
+                      {t.question_text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {customQuestions.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[10px] uppercase font-bold text-[#E9C68A]">Your Custom Questions</p>
+                  {customQuestions.map((qText, idx) => (
+                    <div
+                      key={`${qText}-${idx}`}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[#24151D]/70 border border-[#E9C68A]/30 text-[11px] text-[#F4EAD8]"
+                    >
+                      <span>{qText}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCustomQuestions((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-red-300 hover:text-red-200"
+                        title="Remove custom question"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="flex-1">
+                  <Input
+                    label="Add Custom Question (Optional)"
+                    placeholder="e.g. What sticker is inside the compartment?"
+                    value={newQuestionDraft}
+                    onChange={(e) => setNewQuestionDraft(e.target.value)}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleAddCustomQuestion}
+                  className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs sm:self-end shrink-0"
+                >
+                  Add Question
+                </Button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -375,6 +509,26 @@ export const ReportFoundPage: React.FC = () => {
             </div>
             <Badge variant="gold" className="text-[10px]">Optional</Badge>
           </div>
+
+          {questionSaveError && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-amber-900/30 border border-amber-500/40 text-amber-100 text-xs">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-[#E9C68A] mt-0.5" />
+                <span>{questionSaveError}</span>
+              </div>
+              {createdReportId && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="border-[#E9C68A]/40 text-[#F4EAD8] hover:bg-white/10 text-xs shrink-0"
+                  onClick={() => navigate('/dashboard/my-reports')}
+                >
+                  Skip &amp; View Reports
+                </Button>
+              )}
+            </div>
+          )}
 
           {photoUploadError && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-900/30 border border-red-500/40 text-red-200 text-xs">
@@ -444,7 +598,13 @@ export const ReportFoundPage: React.FC = () => {
             className="font-bold shadow-xl flex items-center gap-2 px-8"
             isLoading={loading}
           >
-            <span>{createdReportId ? 'Retry Photo Upload' : 'Log Found Report'}</span>
+            <span>
+              {createdReportId
+                ? pendingQuestions.length > 0
+                  ? 'Retry Saving Questions'
+                  : 'Retry Photo Upload'
+                : 'Log Found Report'}
+            </span>
             <ArrowRight className="w-4 h-4" />
           </Button>
         </div>

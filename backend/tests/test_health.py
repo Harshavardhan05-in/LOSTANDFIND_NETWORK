@@ -71,8 +71,15 @@ def test_app_logging_emits_info_to_stderr_without_duplication(caplog):
 
 def test_app_env_accepts_environment_alias():
     """Verify APP_ENV resolves from either APP_ENV or ENVIRONMENT so health/security stay aligned."""
-    s_env_only = Settings(_env_file=None, ENVIRONMENT="production")
+    valid_prod_secrets = {
+        "SECRET_KEY": "test-only-production-secret-key-at-least-32-chars",
+        "JWT_SECRET_KEY": "test-only-production-jwt-secret-key-at-least-32-chars",
+        "INITIAL_ADMIN_PASSWORD": "StrongTestPassword!9",
+    }
+    s_env_only = Settings(_env_file=None, ENVIRONMENT="production", **valid_prod_secrets)
     assert s_env_only.APP_ENV == "production"
 
-    s_app_env = Settings(_env_file=None, APP_ENV="staging", ENVIRONMENT="production")
+    s_app_env = Settings(
+        _env_file=None, APP_ENV="staging", ENVIRONMENT="production", **valid_prod_secrets
+    )
     assert s_app_env.APP_ENV == "staging"

@@ -10,7 +10,7 @@ import uuid
 from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.claim import ClaimStatus
+from app.models.claim import AppealStatus, ClaimStatus
 from app.models.report import ReportStatus, ReportType
 from app.schemas.report import PrivateItemDetailResponse, ReportPhotoResponse
 
@@ -22,6 +22,23 @@ class VerificationQuestionCreate(BaseModel):
     display_order: int = 0
 
 
+class VerificationQuestionTemplateResponse(BaseModel):
+    """Reusable category-aware verification question template (no expected answers)."""
+
+    key: str
+    category_key: str
+    question_text: str
+    display_order: int
+
+
+class VerificationQuestionUpdate(BaseModel):
+    """Payload for a found-report owner to update or deactivate a question."""
+
+    question_text: str | None = Field(default=None, min_length=5, max_length=500)
+    is_active: bool | None = None
+    display_order: int | None = None
+
+
 class VerificationQuestionResponse(BaseModel):
     """Owner verification question."""
 
@@ -29,6 +46,8 @@ class VerificationQuestionResponse(BaseModel):
     report_id: uuid.UUID
     question_text: str
     display_order: int
+    is_active: bool = True
+    source_template_key: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -46,6 +65,7 @@ class VerificationAnswerResponse(BaseModel):
     id: uuid.UUID
     question_id: uuid.UUID
     claim_id: uuid.UUID
+    question_text: str | None = None
     answer_text: str
     is_correct: bool | None = None
     submitted_at: datetime
@@ -129,6 +149,59 @@ class ReporterContactResponse(BaseModel):
     approved_at: datetime | None = None
 
 
+class ClaimAppealResponse(BaseModel):
+    """Appeal record preserving original rejection and independent second-level review."""
+
+    id: uuid.UUID
+    claim_id: uuid.UUID
+    appellant_id: uuid.UUID
+    status: AppealStatus
+    appeal_reason: str | None = None
+    original_status: str
+    original_reviewer_id: uuid.UUID | None = None
+    original_rejection_reason: str | None = None
+    original_reviewed_at: datetime | None = None
+    assigned_reviewer_id: uuid.UUID | None = None
+    decided_by_id: uuid.UUID | None = None
+    decision_reason: str | None = None
+    decision_notes: str | None = None
+    submitted_at: datetime
+    assigned_at: datetime | None = None
+    decided_at: datetime | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AppealReassignRequest(BaseModel):
+    """Payload to assign or reassign an appeal to an independent reviewer."""
+
+    reviewer_id: uuid.UUID
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class AppealReviewRequest(BaseModel):
+    """Second-level appeal decision payload (reason mandatory)."""
+
+    decision: str = Field(description="'upheld' or 'overturned'")
+    decision_reason: str = Field(min_length=5, max_length=2000)
+    decision_notes: str | None = Field(default=None, max_length=2000)
+
+
+class ClaimHistoryEntryResponse(BaseModel):
+    """Immutable, role-redacted verification history timeline entry."""
+
+    id: uuid.UUID
+    action: str
+    label: str
+    actor_label: str
+    actor_id: uuid.UUID | None = None
+    old_status: str | None = None
+    new_status: str | None = None
+    reason: str | None = None
+    metadata: dict | None = None
+    created_at: datetime
+
+
 class ClaimResponse(BaseModel):
     """Ownership claim details and verification progress."""
 
@@ -148,8 +221,10 @@ class ClaimResponse(BaseModel):
     resolved_at: datetime | None = None
     item_title: str | None = None
     handover_code: str | None = None
+    can_appeal: bool = False
     evidence: list[ClaimEvidenceResponse] = []
     answers: list[VerificationAnswerResponse] = []
+    appeals: list[ClaimAppealResponse] = []
     lost_report: ClaimReportSummary | None = None
     found_report: ClaimReportSummary | None = None
     reporter_contact: ReporterContactResponse | None = None

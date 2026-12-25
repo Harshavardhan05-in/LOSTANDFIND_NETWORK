@@ -264,3 +264,109 @@ test('reportService sends private_details on found report create/update and offi
   assert.equal(cases[0].found_report.private_details.unique_marks, 'Engraved K.R.');
   assert.equal(cases[0].answers[0].answer_text, 'Engraved K.R. inside flap');
 });
+
+test('category question templates, appeals, and verification history endpoints integrate cleanly', async () => {
+  const calls: Array<{ method?: string; url?: string; isFormData: boolean }> = [];
+  api.defaults.adapter = async (config) => {
+    calls.push({
+      method: config.method,
+      url: config.url,
+      isFormData: typeof FormData !== 'undefined' && config.data instanceof FormData,
+    });
+    if (config.url === '/categories/question-templates') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: [{ key: 'electronics_serial_or_imei', category_key: 'electronics', question_text: 'Last 4 digits?', display_order: 10 }],
+      };
+    }
+    if (config.url === '/reports/found-3/verification-questions' && config.method === 'get') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: [{ id: 'q-1', report_id: 'found-3', question_text: 'Sticker color?', display_order: 100, is_active: true }],
+      };
+    }
+    if (config.url === '/reports/found-3/verification-questions' && config.method === 'post') {
+      return {
+        status: 201,
+        statusText: 'Created',
+        headers: {},
+        config,
+        data: { id: 'q-2', report_id: 'found-3', question_text: 'Inner pocket?', display_order: 101, is_active: true },
+      };
+    }
+    if (config.url === '/claims/claim-3/appeal' && config.method === 'post') {
+      return {
+        status: 201,
+        statusText: 'Created',
+        headers: {},
+        config,
+        data: { id: 'ap-1', claim_id: 'claim-3', status: 'submitted', original_status: 'rejected', appellant_id: 'u-claimant', submitted_at: '2026-12-22T00:00:00Z' },
+      };
+    }
+    if (config.url === '/claims/claim-3/history' && config.method === 'get') {
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+        data: {
+          items: [{ id: 'h-1', action: 'claim_submitted', label: 'Claim Submitted', actor_label: 'You', created_at: '2026-12-22T00:00:00Z' }],
+          total: 1,
+          page: 1,
+          page_size: 20,
+          total_pages: 1,
+          has_next: false,
+          has_prev: false,
+        },
+      };
+    }
+    throw new Error(`Unexpected API call: ${config.method} ${config.url}`);
+  };
+
+  const templates = await reportService.getQuestionTemplates({ category_slug: 'electronics' });
+  assert.equal(templates[0].category_key, 'electronics');
+
+  const questions = await reportService.getReportQuestions('found-3');
+  assert.equal(questions[0].id, 'q-1');
+
+  const added = await reportService.addReportQuestion('found-3', 'Inner pocket?', 101);
+  assert.equal(added.id, 'q-2');
+
+  const appeal = await claimService.submitAppeal('claim-3', {
+    appeal_reason: 'Attaching clearer invoice showing serial number.',
+    files: [makeFile('invoice.pdf', 1024, 'application/pdf')],
+  });
+  assert.equal(appeal.id, 'ap-1');
+  assert.equal(calls.find((c) => c.url === '/claims/claim-3/appeal')?.isFormData, true);
+
+  const history = await claimService.getClaimHistory('claim-3');
+  assert.equal(history.items[0].action, 'claim_submitted');
+});
+
+test('resolveCategoryUuid resolves valid categories and throws on unknown or blank keys', () => {
+  const live = [
+    { id: 'uuid-elec', name: 'Electronics', slug: 'electronics' },
+    { id: 'uuid-veh', name: 'Vehicles & Accessories', slug: 'vehicles-accessories' },
+    { id: 'uuid-cloth', name: 'Clothing & Accessories', slug: 'clothing-accessories' },
+  ];
+
+  assert.equal(reportService.resolveCategoryUuid('vehicles-accessories', live), 'uuid-veh');
+  assert.equal(reportService.resolveCategoryUuid('uuid-cloth', live), 'uuid-cloth');
+  assert.equal(reportService.resolveCategoryUuid('electronics', []), '00000000-0000-0000-0000-000000000001');
+
+  assert.throws(
+    () => reportService.resolveCategoryUuid('totally-unknown-category', live),
+    /Unknown item category/i
+  );
+  assert.throws(
+    () => reportService.resolveCategoryUuid('totally-unknown-category', []),
+    /Unknown item category/i
+  );
+  assert.throws(() => reportService.resolveCategoryUuid('', live), /Please select an item category/i);
+});

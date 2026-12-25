@@ -16,7 +16,7 @@ from app.models.claim import Claim, ClaimStatus
 from app.models.handover import HandoverRecord, HandoverStatus
 from app.models.officer import AssignmentStatus, OfficerAssignment
 from app.models.report import Report, ReportStatus
-from app.models.user import SecurityOfficerProfile, User, UserRole
+from app.models.user import AccountStatus, SecurityOfficerProfile, User, UserRole
 from app.schemas.admin import OfficerDutyUpdate
 
 
@@ -152,12 +152,18 @@ class OfficerService:
         if claim.status in (
             ClaimStatus.APPROVED,
             ClaimStatus.REJECTED,
+            ClaimStatus.APPEALED,
             ClaimStatus.RESOLVED,
             ClaimStatus.CANCELLED,
         ):
+            detail = (
+                "Appealed claims must be reassigned through the appeal reassignment workflow."
+                if claim.status == ClaimStatus.APPEALED
+                else f"Cannot assign claim in {claim.status.value} status"
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot assign claim in {claim.status.value} status",
+                detail=detail,
             )
 
         lost_report = (
@@ -190,13 +196,23 @@ class OfficerService:
 
         officer_res = await db.execute(select(User).where(User.id == officer_id))
         target_officer = officer_res.scalar_one_or_none()
-        if not target_officer or target_officer.role not in (
+        if not target_officer:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target officer not found",
+            )
+        if target_officer.role not in (
             UserRole.SECURITY_OFFICER,
             UserRole.SUPER_ADMIN,
         ):
             raise HTTPException(
-                status_code=422,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Target assignee must be an accredited Security Officer or Super Admin",
+            )
+        if target_officer.status != AccountStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Target assignee account is not active.",
             )
 
         is_target_conflicted = (
@@ -211,11 +227,13 @@ class OfficerService:
             )
 
         previous_officer_id = claim.assigned_officer_id
+        old_status = claim.status.value if hasattr(claim.status, "value") else str(claim.status)
 
         # Update claim assigned officer
         claim.assigned_officer_id = officer_id
         if claim.status == ClaimStatus.PENDING:
             claim.status = ClaimStatus.UNDER_REVIEW
+        new_status = claim.status.value if hasattr(claim.status, "value") else str(claim.status)
 
         # Record assignment
         assignment_res = await db.execute(
@@ -239,6 +257,38 @@ class OfficerService:
             assignment.notes = notes
 
         await db.flush()
+
+        from app.services.audit_service import AuditService
+
+        await AuditService.log_action(
+            db=db,
+            user_id=assigner.id,
+            action="claim_officer_assigned",
+            resource_type="claim",
+            resource_id=claim.id,
+            old_values={
+                "status": old_status,
+                "assigned_officer_id": str(previous_officer_id) if previous_officer_id else None,
+            },
+            new_values={
+                "status": new_status,
+                "assigned_officer_id": str(officer_id),
+            },
+            reason=notes or "Officer assigned for claim review",
+            commit=False,
+        )
+        if old_status != new_status and new_status == ClaimStatus.UNDER_REVIEW.value:
+            await AuditService.log_action(
+                db=db,
+                user_id=assigner.id,
+                action="claim_review_started",
+                resource_type="claim",
+                resource_id=claim.id,
+                old_values={"status": old_status},
+                new_values={"status": new_status},
+                reason="Review started upon officer assignment",
+                commit=False,
+            )
 
         # Keep officer active case counters synchronized
         for uid in {previous_officer_id, officer_id}:

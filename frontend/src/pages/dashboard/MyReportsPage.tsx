@@ -1,12 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { FileQuestion, PackageCheck, MapPin, Calendar, ArrowRight, Edit3, Trash2, Phone, Lock } from 'lucide-react';
+import { FileQuestion, PackageCheck, MapPin, Calendar, ArrowRight, Edit3, Trash2, Phone, Lock, HelpCircle } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
 import { api } from '@/services/api';
-import { reportService } from '@/services/report.service';
+import { reportService, VerificationQuestionItem } from '@/services/report.service';
 import { validateReporterPhone } from '@/lib/phoneValidation';
 import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
@@ -26,6 +26,10 @@ export const MyReportsPage: React.FC = () => {
     confidential_clues: '',
   });
   const [savingPrivate, setSavingPrivate] = useState(false);
+  const [editingQuestionsReportId, setEditingQuestionsReportId] = useState<string | null>(null);
+  const [reportQuestions, setReportQuestions] = useState<VerificationQuestionItem[]>([]);
+  const [newQuestionText, setNewQuestionText] = useState('');
+  const [savingQuestion, setSavingQuestion] = useState(false);
 
   const fetchUserReports = async () => {
     setLoading(true);
@@ -147,6 +151,53 @@ export const MyReportsPage: React.FC = () => {
       toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to update private details.');
     } finally {
       setSavingPrivate(false);
+    }
+  };
+
+  const handleOpenQuestionsEditor = async (reportId: string) => {
+    if (editingQuestionsReportId === reportId) {
+      setEditingQuestionsReportId(null);
+      return;
+    }
+    setEditingQuestionsReportId(reportId);
+    setNewQuestionText('');
+    try {
+      const qs = await reportService.getReportQuestions(reportId, true);
+      setReportQuestions(qs);
+    } catch {
+      toast.error('Unable to load verification questions.');
+      setReportQuestions([]);
+    }
+  };
+
+  const handleAddReportQuestion = async (reportId: string) => {
+    const cleaned = newQuestionText.trim();
+    if (cleaned.length < 5) {
+      toast.error('Question must be at least 5 characters.');
+      return;
+    }
+    setSavingQuestion(true);
+    try {
+      const created = await reportService.addReportQuestion(reportId, cleaned);
+      setReportQuestions((prev) => [...prev, created]);
+      setNewQuestionText('');
+      toast.success('Custom verification question added.');
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Failed to add question.');
+    } finally {
+      setSavingQuestion(false);
+    }
+  };
+
+  const handleToggleQuestionActive = async (reportId: string, question: VerificationQuestionItem) => {
+    try {
+      const updated = await reportService.updateReportQuestion(reportId, question.id, {
+        is_active: !question.is_active,
+      });
+      setReportQuestions((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
+      toast.success(updated.is_active ? 'Question enabled.' : 'Question deactivated.');
+    } catch (err: any) {
+      toast.error(err.response?.data?.message || err.response?.data?.detail || 'Unable to update question.');
     }
   };
 
@@ -341,6 +392,15 @@ export const MyReportsPage: React.FC = () => {
                           <Lock className="w-3.5 h-3.5 mr-1" />
                           <span>{editingPrivateReportId === report.id ? 'Close Details' : 'Hidden Details'}</span>
                         </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                          onClick={() => handleOpenQuestionsEditor(report.id)}
+                        >
+                          <HelpCircle className="w-3.5 h-3.5 mr-1" />
+                          <span>{editingQuestionsReportId === report.id ? 'Close Questions' : 'Questions'}</span>
+                        </Button>
                       </>
                     )}
                     <Link to="/dashboard/matches">
@@ -427,6 +487,53 @@ export const MyReportsPage: React.FC = () => {
                       >
                         <Edit3 className="w-3.5 h-3.5 mr-1" />
                         <span>Save Hidden Details</span>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {editingQuestionsReportId === report.id && (
+                  <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
+                    <p className="text-[11px] text-[#E9C68A] font-medium">
+                      Verification Questions for Claimants (Never include expected answers)
+                    </p>
+                    <div className="space-y-2">
+                      {reportQuestions.map((q) => (
+                        <div
+                          key={q.id}
+                          className="p-2.5 rounded-xl bg-[#24151D]/60 border border-white/10 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <span className={q.is_active ? 'text-[#F4EAD8]' : 'text-[#DCC5A3]/40 line-through'}>
+                            {q.question_text}
+                          </span>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleToggleQuestionActive(report.id, q)}
+                            className="border-white/20 text-[10px] shrink-0"
+                          >
+                            {q.is_active ? 'Disable' : 'Enable'}
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <div className="flex-1">
+                        <Input
+                          label="Add Custom Verification Question"
+                          placeholder="Ask something only the true owner would know..."
+                          value={newQuestionText}
+                          onChange={(e) => setNewQuestionText(e.target.value)}
+                        />
+                      </div>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        isLoading={savingQuestion}
+                        onClick={() => handleAddReportQuestion(report.id)}
+                        className="text-xs font-bold sm:self-end shrink-0"
+                      >
+                        Add Question
                       </Button>
                     </div>
                   </div>

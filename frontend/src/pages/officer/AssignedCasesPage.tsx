@@ -1,18 +1,23 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldCheck, FileText, CheckCircle2, Lock, Eye, Phone } from 'lucide-react';
+import { ShieldCheck, FileText, CheckCircle2, Lock, Eye, Phone, Clock } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { officerService } from '@/services/officer.service';
-import { claimService } from '@/services/claim.service';
+import { ClaimHistoryEntry, claimService } from '@/services/claim.service';
+import { useAuthStore } from '@/stores/authStore';
 import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
 export const AssignedCasesPage: React.FC = () => {
+  const { user } = useAuthStore();
   const [cases, setCases] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedCase, setSelectedCase] = useState<any | null>(null);
   const [decisionMade, setDecisionMade] = useState<string | null>(null);
   const [handoverCode, setHandoverCode] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<ClaimHistoryEntry[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
 
   const fetchCases = async () => {
     setLoading(true);
@@ -48,6 +53,56 @@ export const AssignedCasesPage: React.FC = () => {
     }
   };
 
+  const handleToggleHistory = async () => {
+    if (!selectedCase) return;
+    if (showHistory) {
+      setShowHistory(false);
+      return;
+    }
+    setShowHistory(true);
+    setLoadingHistory(true);
+    try {
+      const res = await claimService.getClaimHistory(selectedCase.id, { page: 1, page_size: 50 });
+      setHistoryEntries(res.items || []);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Unable to load verification history.');
+      setHistoryEntries([]);
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const handleAppealDecision = async (decision: 'upheld' | 'overturned') => {
+    if (!selectedCase) return;
+    const activeAppeal = (selectedCase.appeals || []).find(
+      (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+    );
+    if (!activeAppeal) return;
+    const reason = window.prompt(
+      decision === 'overturned'
+        ? 'Reason for overturning the rejection and approving ownership:'
+        : 'Reason for upholding the original rejection:',
+      ''
+    );
+    if (reason === null) return;
+    if (reason.trim().length < 5) {
+      toast.error('Please enter a decision reason of at least 5 characters.');
+      return;
+    }
+    try {
+      const updated = await claimService.reviewAppeal(selectedCase.id, activeAppeal.id, {
+        decision,
+        decision_reason: reason.trim(),
+      });
+      setHandoverCode(updated.handover_code || `FN-${selectedCase.id.slice(0, 4).toUpperCase()}`);
+      setDecisionMade(decision === 'overturned' ? 'approved' : 'appeal upheld');
+      toast.success(`Appeal ${decision.toUpperCase()} successfully!`);
+      await fetchCases();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Failed to record appeal decision.');
+    }
+  };
+
   const handleDecision = async (status: 'approved' | 'rejected' | 'more_evidence_required') => {
     if (!selectedCase) return;
 
@@ -80,6 +135,34 @@ export const AssignedCasesPage: React.FC = () => {
       toast.error(err.response?.data?.detail || 'Failed to update case decision.');
     }
   };
+
+  const activeAppealForSelected =
+    selectedCase?.status === 'appealed'
+      ? (selectedCase.appeals || []).find(
+          (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+        ) || null
+      : null;
+
+  const isRecusedOriginalReviewer = Boolean(
+    activeAppealForSelected &&
+      user?.id &&
+      user?.role !== 'super_admin' &&
+      activeAppealForSelected.original_reviewer_id === user.id
+  );
+
+  const isAssignedToOtherReviewer = Boolean(
+    activeAppealForSelected &&
+      user?.id &&
+      user?.role !== 'super_admin' &&
+      activeAppealForSelected.assigned_reviewer_id &&
+      activeAppealForSelected.assigned_reviewer_id !== user.id
+  );
+
+  const isAuthorizedAppealReviewer = Boolean(
+    activeAppealForSelected &&
+      (user?.role === 'super_admin' ||
+        (!isRecusedOriginalReviewer && !isAssignedToOtherReviewer))
+  );
 
   return (
     <div className="space-y-8 text-left">
@@ -144,7 +227,11 @@ export const AssignedCasesPage: React.FC = () => {
               {cases.map((c) => (
                 <button
                   key={c.id}
-                  onClick={() => setSelectedCase(c)}
+                  onClick={() => {
+                    setSelectedCase(c);
+                    setShowHistory(false);
+                    setHistoryEntries([]);
+                  }}
                   className={`px-3 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
                     selectedCase?.id === c.id
                       ? 'bg-[#E9C68A] text-[#24151D] shadow-md'
@@ -297,8 +384,10 @@ export const AssignedCasesPage: React.FC = () => {
               <div className="space-y-3 text-xs text-[#DCC5A3]/90 leading-relaxed">
                 {selectedCase.answers && selectedCase.answers.length > 0 ? (
                   selectedCase.answers.map((a: any, i: number) => (
-                    <div key={i} className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#A77A67]/30 space-y-1">
-                      <span className="text-[10px] uppercase font-bold text-[#E9C68A]">Answer #{i + 1}</span>
+                    <div key={a.id || i} className="p-4 rounded-2xl bg-[#24151D]/60 border border-[#A77A67]/30 space-y-1">
+                      <span className="text-[10px] uppercase font-bold text-[#E9C68A]">
+                        {a.question_text || `Answer #${i + 1}`}
+                      </span>
                       <p className="font-mono text-[#F4EAD8]">{a.answer_text}</p>
                     </div>
                   ))
@@ -337,40 +426,134 @@ export const AssignedCasesPage: React.FC = () => {
 
           </div>
 
+          {/* Appeal Context Banner (when under second-level review) */}
+          {selectedCase.status === 'appealed' && Array.isArray(selectedCase.appeals) && selectedCase.appeals.length > 0 && (
+            <div className="rounded-3xl bg-[#302333] border-2 border-[#E9C68A]/50 p-6 shadow-2xl space-y-2 text-xs">
+              <p className="text-[10px] uppercase font-bold text-[#E9C68A] tracking-wider">
+                Second-Level Appeal Under Review
+              </p>
+              <p className="text-[#DCC5A3]/90">
+                <strong className="text-[#F4EAD8]">Original Rejection Reason:</strong>{' '}
+                {selectedCase.appeals[0].original_rejection_reason || selectedCase.rejection_reason || 'Not recorded'}
+              </p>
+              <p className="text-[#DCC5A3]/90">
+                <strong className="text-[#F4EAD8]">Claimant Appeal Explanation:</strong>{' '}
+                {selectedCase.appeals[0].appeal_reason}
+              </p>
+            </div>
+          )}
+
           {/* Adjudication Action Panel */}
-          <div className="rounded-3xl bg-[#24151D] border-2 border-[#E9C68A]/40 p-6 sm:p-7 shadow-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
-            <div>
-              <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">Officer Adjudication Decision</h4>
-              <p className="text-xs text-[#DCC5A3]/75">Authorize physical release at station desk or request secondary documentation.</p>
+          <div className="rounded-3xl bg-[#24151D] border-2 border-[#E9C68A]/40 p-6 sm:p-7 shadow-2xl space-y-4">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
+              <div>
+                <h4 className="font-serif font-bold text-[#F4EAD8] text-lg">
+                  {selectedCase.status === 'appealed' ? 'Second-Level Appeal Decision' : 'Officer Adjudication Decision'}
+                </h4>
+                <p className="text-xs text-[#DCC5A3]/75">
+                  {selectedCase.status === 'appealed'
+                    ? 'Independently uphold the rejection or overturn it to unlock handover.'
+                    : 'Authorize physical release at station desk or request secondary documentation.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+                {selectedCase.status === 'appealed' ? (
+                  isAuthorizedAppealReviewer ? (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="md"
+                        className="font-bold flex items-center gap-2 shadow-lg"
+                        onClick={() => handleAppealDecision('overturned')}
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Overturn &amp; Approve</span>
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="md"
+                        className="font-bold text-xs"
+                        onClick={() => handleAppealDecision('upheld')}
+                      >
+                        Uphold Rejection
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-xs text-[#E9C68A] border border-[#E9C68A]/40 bg-[#302333] px-3 py-2 rounded-xl">
+                      {isRecusedOriginalReviewer
+                        ? 'Recused: you issued the original rejection and cannot adjudicate this appeal.'
+                        : 'Assigned to another independent reviewer for second-level adjudication.'}
+                    </span>
+                  )
+                ) : (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      className="font-bold flex items-center gap-2 shadow-lg"
+                      onClick={() => handleDecision('approved')}
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Approve Claim & Issue Handover Pass</span>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="md"
+                      className="border-white/30 text-[#F4EAD8] hover:bg-white/10 text-xs"
+                      onClick={() => handleDecision('more_evidence_required')}
+                    >
+                      Request More Evidence
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="md"
+                      className="font-bold text-xs"
+                      onClick={() => handleDecision('rejected')}
+                    >
+                      Reject Claim
+                    </Button>
+                  </>
+                )}
+                <Button
+                  variant="outline"
+                  size="md"
+                  onClick={handleToggleHistory}
+                  className="border-[#E9C68A]/40 text-[#E9C68A] hover:bg-white/10 text-xs"
+                >
+                  <Clock className="w-3.5 h-3.5 mr-1" />
+                  <span>{showHistory ? 'Hide History' : 'Verification History'}</span>
+                </Button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-              <Button 
-                variant="primary" 
-                size="md" 
-                className="font-bold flex items-center gap-2 shadow-lg"
-                onClick={() => handleDecision('approved')}
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Approve Claim & Issue Handover Pass</span>
-              </Button>
-              <Button 
-                variant="outline" 
-                size="md" 
-                className="border-white/30 text-[#F4EAD8] hover:bg-white/10 text-xs"
-                onClick={() => handleDecision('more_evidence_required')}
-              >
-                Request More Evidence
-              </Button>
-              <Button 
-                variant="danger" 
-                size="md" 
-                className="font-bold text-xs"
-                onClick={() => handleDecision('rejected')}
-              >
-                Reject Claim
-              </Button>
-            </div>
+            {showHistory && (
+              <div className="pt-4 border-t border-white/10 space-y-2 text-xs">
+                {loadingHistory ? (
+                  <p className="italic text-[#DCC5A3]/70">Loading verification history...</p>
+                ) : historyEntries.length === 0 ? (
+                  <p className="italic text-[#DCC5A3]/70">No verification events recorded.</p>
+                ) : (
+                  historyEntries.map((entry) => (
+                    <div key={entry.id} className="p-2.5 rounded-xl bg-[#351C2B]/60 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                      <div>
+                        <span className="font-semibold text-[#F4EAD8]">{entry.label}</span>
+                        <span className="text-[#DCC5A3]/70"> • {entry.actor_label}</span>
+                        {entry.new_status && (
+                          <span className="text-[#E9C68A] font-mono text-[10px]">
+                            {' '}({entry.old_status ? `${entry.old_status} → ` : ''}{entry.new_status})
+                          </span>
+                        )}
+                        {entry.reason && <p className="text-[#DCC5A3]/80 text-[11px] mt-0.5">{entry.reason}</p>}
+                      </div>
+                      <span className="text-[10px] text-[#DCC5A3]/60 shrink-0">
+                        {new Date(entry.created_at).toLocaleString()}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
 
         </div>
