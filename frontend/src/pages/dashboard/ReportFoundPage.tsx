@@ -21,6 +21,8 @@ export const ReportFoundPage: React.FC = () => {
   const [createdReportId, setCreatedReportId] = useState<string | null>(null);
   const [uploadedPhotographs, setUploadedPhotographs] = useState<ReportPhotograph[]>([]);
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [questionSaveError, setQuestionSaveError] = useState<string | null>(null);
+  const [pendingQuestions, setPendingQuestions] = useState<string[]>([]);
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [privateDetailsError, setPrivateDetailsError] = useState<string | null>(null);
   const [state, setState] = useState('Telangana');
@@ -88,15 +90,44 @@ export const ReportFoundPage: React.FC = () => {
     e.preventDefault();
     setLoading(true);
     setPhotoUploadError(null);
+    setQuestionSaveError(null);
     try {
       if (createdReportId) {
-        if (photos.length > 0) {
-          const updated = await reportService.uploadReportPhotos(createdReportId, photos);
-          setUploadedPhotographs(updated.photographs || []);
-          toast.success(`Uploaded ${photos.length} photograph(s) to your saved report!`);
-        } else {
-          toast.success('Saved report verified! Redirecting to your reports.');
+        let remainingFailedPhotos = false;
+        if (photos.length > 0 && photoUploadError) {
+          try {
+            const updated = await reportService.uploadReportPhotos(createdReportId, photos);
+            setUploadedPhotographs(updated.photographs || []);
+            setPhotos([]);
+          } catch (uploadErr: any) {
+            remainingFailedPhotos = true;
+            setPhotoUploadError(uploadErr.message || 'Photograph upload failed. Retry or remove failing files.');
+          }
         }
+
+        const questionsToSave = pendingQuestions.length > 0 ? pendingQuestions : [];
+        if (questionsToSave.length > 0) {
+          const results = await Promise.allSettled(
+            questionsToSave.map((qText, idx) =>
+              reportService.addReportQuestion(createdReportId, qText, 100 + idx)
+            )
+          );
+          const failed = questionsToSave.filter((_, idx) => results[idx].status === 'rejected');
+          setPendingQuestions(failed);
+          if (failed.length > 0) {
+            const msg = `${failed.length} custom verification question(s) could not be saved. Retry or continue to your reports.`;
+            setQuestionSaveError(msg);
+            toast.error(msg);
+            return;
+          }
+        }
+
+        if (remainingFailedPhotos) {
+          toast.error('Some photographs could not be uploaded. Please retry.');
+          return;
+        }
+
+        toast.success('Saved report verified! Redirecting to your reports.');
         navigate('/dashboard/my-reports');
         return;
       }
@@ -152,11 +183,20 @@ export const ReportFoundPage: React.FC = () => {
       );
       setUploadedPhotographs(created.photographs || []);
       if (customQuestions.length > 0) {
-        await Promise.allSettled(
+        const results = await Promise.allSettled(
           customQuestions.map((qText, idx) =>
             reportService.addReportQuestion(created.id, qText, 100 + idx)
           )
         );
+        const failed = customQuestions.filter((_, idx) => results[idx].status === 'rejected');
+        if (failed.length > 0) {
+          setCreatedReportId(created.id);
+          setPendingQuestions(failed);
+          const msg = `Found report saved, but ${failed.length} of ${customQuestions.length} custom verification question(s) failed to save. Click retry below or skip to your reports.`;
+          setQuestionSaveError(msg);
+          toast.error(msg);
+          return;
+        }
       }
       toast.success(
         photos.length > 0
@@ -169,6 +209,9 @@ export const ReportFoundPage: React.FC = () => {
         setCreatedReportId(err.report.id);
         setUploadedPhotographs(err.report.photographs || []);
         setPhotoUploadError(err.message);
+        if (customQuestions.length > 0) {
+          setPendingQuestions(customQuestions);
+        }
         toast.error(err.message);
       } else if (createdReportId) {
         const msg = err.message || 'Photograph upload failed. Retry or remove failing files.';
@@ -467,6 +510,26 @@ export const ReportFoundPage: React.FC = () => {
             <Badge variant="gold" className="text-[10px]">Optional</Badge>
           </div>
 
+          {questionSaveError && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-amber-900/30 border border-amber-500/40 text-amber-100 text-xs">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-[#E9C68A] mt-0.5" />
+                <span>{questionSaveError}</span>
+              </div>
+              {createdReportId && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="border-[#E9C68A]/40 text-[#F4EAD8] hover:bg-white/10 text-xs shrink-0"
+                  onClick={() => navigate('/dashboard/my-reports')}
+                >
+                  Skip &amp; View Reports
+                </Button>
+              )}
+            </div>
+          )}
+
           {photoUploadError && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-red-900/30 border border-red-500/40 text-red-200 text-xs">
               <div className="flex items-start gap-2">
@@ -535,7 +598,13 @@ export const ReportFoundPage: React.FC = () => {
             className="font-bold shadow-xl flex items-center gap-2 px-8"
             isLoading={loading}
           >
-            <span>{createdReportId ? 'Retry Photo Upload' : 'Log Found Report'}</span>
+            <span>
+              {createdReportId
+                ? pendingQuestions.length > 0
+                  ? 'Retry Saving Questions'
+                  : 'Retry Photo Upload'
+                : 'Log Found Report'}
+            </span>
             <ArrowRight className="w-4 h-4" />
           </Button>
         </div>

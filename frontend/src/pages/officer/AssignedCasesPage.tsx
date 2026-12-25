@@ -4,10 +4,12 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { officerService } from '@/services/officer.service';
 import { ClaimHistoryEntry, claimService } from '@/services/claim.service';
+import { useAuthStore } from '@/stores/authStore';
 import { resolveImageUrl } from '@/lib/constants';
 import toast from 'react-hot-toast';
 
 export const AssignedCasesPage: React.FC = () => {
+  const { user } = useAuthStore();
   const [cases, setCases] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedCase, setSelectedCase] = useState<any | null>(null);
@@ -133,6 +135,34 @@ export const AssignedCasesPage: React.FC = () => {
       toast.error(err.response?.data?.detail || 'Failed to update case decision.');
     }
   };
+
+  const activeAppealForSelected =
+    selectedCase?.status === 'appealed'
+      ? (selectedCase.appeals || []).find(
+          (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+        ) || null
+      : null;
+
+  const isRecusedOriginalReviewer = Boolean(
+    activeAppealForSelected &&
+      user?.id &&
+      user?.role !== 'super_admin' &&
+      activeAppealForSelected.original_reviewer_id === user.id
+  );
+
+  const isAssignedToOtherReviewer = Boolean(
+    activeAppealForSelected &&
+      user?.id &&
+      user?.role !== 'super_admin' &&
+      activeAppealForSelected.assigned_reviewer_id &&
+      activeAppealForSelected.assigned_reviewer_id !== user.id
+  );
+
+  const isAuthorizedAppealReviewer = Boolean(
+    activeAppealForSelected &&
+      (user?.role === 'super_admin' ||
+        (!isRecusedOriginalReviewer && !isAssignedToOtherReviewer))
+  );
 
   return (
     <div className="space-y-8 text-left">
@@ -429,25 +459,33 @@ export const AssignedCasesPage: React.FC = () => {
 
               <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
                 {selectedCase.status === 'appealed' ? (
-                  <>
-                    <Button
-                      variant="primary"
-                      size="md"
-                      className="font-bold flex items-center gap-2 shadow-lg"
-                      onClick={() => handleAppealDecision('overturned')}
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Overturn &amp; Approve</span>
-                    </Button>
-                    <Button
-                      variant="danger"
-                      size="md"
-                      className="font-bold text-xs"
-                      onClick={() => handleAppealDecision('upheld')}
-                    >
-                      Uphold Rejection
-                    </Button>
-                  </>
+                  isAuthorizedAppealReviewer ? (
+                    <>
+                      <Button
+                        variant="primary"
+                        size="md"
+                        className="font-bold flex items-center gap-2 shadow-lg"
+                        onClick={() => handleAppealDecision('overturned')}
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Overturn &amp; Approve</span>
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="md"
+                        className="font-bold text-xs"
+                        onClick={() => handleAppealDecision('upheld')}
+                      >
+                        Uphold Rejection
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-xs text-[#E9C68A] border border-[#E9C68A]/40 bg-[#302333] px-3 py-2 rounded-xl">
+                      {isRecusedOriginalReviewer
+                        ? 'Recused: you issued the original rejection and cannot adjudicate this appeal.'
+                        : 'Assigned to another independent reviewer for second-level adjudication.'}
+                    </span>
+                  )
                 ) : (
                   <>
                     <Button

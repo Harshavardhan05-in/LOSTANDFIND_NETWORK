@@ -8,9 +8,11 @@ persisted in the existing VerificationQuestion table.
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ForbiddenError, NotFoundError, ValidationError
@@ -185,25 +187,93 @@ CATEGORY_QUESTION_TEMPLATES: dict[str, list[QuestionTemplate]] = {
     ],
 }
 
-# Maps slug/name keywords to normalized template buckets.
-_KEYWORD_TO_BUCKET: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("electron", "phone", "mobile", "laptop", "tablet", "earbud", "headphone", "camera", "charger", "gadget"), "electronics"),
-    (("bag", "luggage", "backpack", "purse", "suitcase", "handbag", "pouch"), "bags"),
-    (("wallet", "money", "cash", "cardholder"), "wallets"),
-    (("document", "passport", "license", "licence", "certificate", "card", "id"), "documents"),
-    (("jewel", "watch", "ring", "chain", "necklace", "bracelet", "earring"), "jewellery"),
-    (("cloth", "apparel", "jacket", "shirt", "shoe", "glasses", "spectacle", "sunglass", "accessor", "umbrella"), "clothing"),
-    (("key",), "keys"),
-    (("book", "stationer", "notebook", "diary", "pen"), "books"),
-    (("vehicle", "helmet", "bike", "car", "cycle", "scooter"), "vehicles"),
+# Explicit category/subcategory slug mappings take precedence over token matching.
+_EXPLICIT_SLUG_TO_BUCKET: dict[str, str] = {
+    "electronics": "electronics",
+    "mobile-phone": "electronics",
+    "mobile-phones": "electronics",
+    "phones": "electronics",
+    "laptop": "electronics",
+    "laptops": "electronics",
+    "tablet": "electronics",
+    "tablets": "electronics",
+    "keyboard": "electronics",
+    "keyboards": "electronics",
+    "bags": "bags",
+    "bags-luggage": "bags",
+    "wallets": "wallets",
+    "wallet": "wallets",
+    "documents": "documents",
+    "id-cards": "documents",
+    "jewellery": "jewellery",
+    "jewelry": "jewellery",
+    "solid-gold-coins": "jewellery",
+    "gold-coins": "jewellery",
+    "clothing": "clothing",
+    "bridal-wear": "clothing",
+    "keys": "keys",
+    "books": "books",
+    "books-stationery": "books",
+    "vehicles": "vehicles",
+}
+
+# Exact word-token mappings (avoids substring collisions like "id" in "video"/"kids"/"solid"/"bridal" or "key" in "keyboard").
+_EXACT_TOKEN_TO_BUCKET: tuple[tuple[frozenset[str], str], ...] = (
+    (frozenset({
+        "electronic", "electronics", "phone", "phones", "mobile", "mobiles", "smartphone", "smartphones",
+        "laptop", "laptops", "tablet", "tablets", "earbud", "earbuds", "headphone", "headphones",
+        "camera", "cameras", "charger", "chargers", "gadget", "gadgets", "keyboard", "keyboards",
+        "mouse", "powerbank", "smartwatch", "airpods", "speaker", "speakers", "usb", "pendrive",
+    }), "electronics"),
+    (frozenset({
+        "bag", "bags", "luggage", "backpack", "backpacks", "purse", "purses",
+        "suitcase", "suitcases", "handbag", "handbags", "pouch", "pouches", "satchel", "tote",
+    }), "bags"),
+    (frozenset({
+        "wallet", "wallets", "money", "cash", "cardholder", "cardholders", "billfold",
+    }), "wallets"),
+    (frozenset({
+        "document", "documents", "passport", "passports", "license", "licenses", "licence", "licences",
+        "certificate", "certificates", "card", "cards", "id", "ids", "aadhaar", "pan", "voter", "badge",
+    }), "documents"),
+    (frozenset({
+        "jewel", "jewels", "jewellery", "jewelry", "watch", "watches", "ring", "rings",
+        "chain", "chains", "necklace", "necklaces", "bracelet", "bracelets", "earring", "earrings",
+        "gold", "silver", "coin", "coins", "bangle", "bangles", "pendant", "anklet",
+    }), "jewellery"),
+    (frozenset({
+        "cloth", "clothes", "clothing", "apparel", "wear", "jacket", "jackets", "shirt", "shirts",
+        "shoe", "shoes", "glasses", "spectacle", "spectacles", "sunglass", "sunglasses",
+        "accessory", "accessories", "umbrella", "umbrellas", "scarf", "coat", "dress", "saree",
+        "kurta", "bridal", "hat", "cap", "belt",
+    }), "clothing"),
+    (frozenset({
+        "key", "keys", "keychain", "keychains", "keyfob", "fob", "keyring",
+    }), "keys"),
+    (frozenset({
+        "book", "books", "stationery", "notebook", "notebooks", "diary", "diaries",
+        "pen", "pens", "textbook", "textbooks", "folder", "folders", "journal",
+    }), "books"),
+    (frozenset({
+        "vehicle", "vehicles", "helmet", "helmets", "bike", "bikes", "bicycle", "bicycles",
+        "car", "cars", "cycle", "cycles", "scooter", "scooters", "motorcycle",
+    }), "vehicles"),
 )
 
 
 def resolve_template_bucket(category_slug: str | None, category_name: str | None = None) -> str:
-    """Resolve a category/subcategory slug or name to its reusable template bucket."""
+    """Resolve a category/subcategory slug or name to its reusable template bucket without substring collisions."""
+    slug_norm = (category_slug or "").strip().lower()
+    if slug_norm in _EXPLICIT_SLUG_TO_BUCKET:
+        return _EXPLICIT_SLUG_TO_BUCKET[slug_norm]
+
     haystack = f"{category_slug or ''} {category_name or ''}".lower()
-    for keywords, bucket in _KEYWORD_TO_BUCKET:
-        if any(kw in haystack for kw in keywords):
+    tokens = set(re.findall(r"[a-z0-9]+", haystack))
+    if not tokens:
+        return "default"
+
+    for bucket_tokens, bucket in _EXACT_TOKEN_TO_BUCKET:
+        if tokens & bucket_tokens:
             return bucket
     return "default"
 
@@ -270,6 +340,11 @@ class VerificationQuestionService:
         if report.type != ReportType.FOUND:
             return []
 
+        # Lock the report row so concurrent requests cannot race to insert duplicate default questions.
+        await self.db.execute(
+            select(Report.id).where(Report.id == report.id).with_for_update()
+        )
+
         existing_res = await self.db.execute(
             select(VerificationQuestion)
             .where(VerificationQuestion.report_id == report.id)
@@ -284,18 +359,27 @@ class VerificationQuestionService:
             subcategory_id=report.subcategory_id,
         )
         created: list[VerificationQuestion] = []
-        for t in templates:
-            q = VerificationQuestion(
-                report_id=report.id,
-                question_text=t["question_text"],
-                display_order=t["display_order"],
-                is_active=True,
-                source_template_key=t["key"],
+        try:
+            async with self.db.begin_nested():
+                for t in templates:
+                    q = VerificationQuestion(
+                        report_id=report.id,
+                        question_text=t["question_text"],
+                        display_order=t["display_order"],
+                        is_active=True,
+                        source_template_key=t["key"],
+                    )
+                    self.db.add(q)
+                    created.append(q)
+                await self.db.flush()
+            return created
+        except IntegrityError:
+            refetched = await self.db.execute(
+                select(VerificationQuestion)
+                .where(VerificationQuestion.report_id == report.id)
+                .order_by(VerificationQuestion.display_order.asc(), VerificationQuestion.created_at.asc())
             )
-            self.db.add(q)
-            created.append(q)
-        await self.db.flush()
-        return created
+            return list(refetched.scalars().all())
 
     async def list_report_questions(
         self,
@@ -319,15 +403,23 @@ class VerificationQuestionService:
             is_staff = current_user.role in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN)
             can_see_inactive = is_owner or is_staff
 
-        # Lazily materialize category templates for legacy/new found reports that have none yet
-        existing_count = await self.db.scalar(
-            select(func.count(VerificationQuestion.id)).where(
-                VerificationQuestion.report_id == report.id
-            )
+        # Lazily materialize category templates only for open/active found reports that have none yet
+        non_materializable_statuses = (
+            ReportStatus.CANCELLED,
+            ReportStatus.CLOSED,
+            ReportStatus.EXPIRED,
+            ReportStatus.RECOVERED,
+            ReportStatus.RETURNED,
         )
-        if not existing_count:
-            await self.ensure_default_questions_for_report(report)
-            await self.db.commit()
+        if report.status not in non_materializable_statuses:
+            existing_count = await self.db.scalar(
+                select(func.count(VerificationQuestion.id)).where(
+                    VerificationQuestion.report_id == report.id
+                )
+            )
+            if not existing_count:
+                await self.ensure_default_questions_for_report(report)
+                await self.db.commit()
 
         stmt = select(VerificationQuestion).where(VerificationQuestion.report_id == report.id)
         if not can_see_inactive:
@@ -345,7 +437,9 @@ class VerificationQuestionService:
     ) -> VerificationQuestion:
         """Allow a Found report owner (or Super Admin) to add a custom verification question."""
         report = (
-            await self.db.execute(select(Report).where(Report.id == report_id))
+            await self.db.execute(
+                select(Report).where(Report.id == report_id).with_for_update()
+            )
         ).scalar_one_or_none()
         if not report:
             raise NotFoundError("Report not found.")
@@ -362,12 +456,34 @@ class VerificationQuestionService:
             ReportStatus.RETURNED,
             ReportStatus.CANCELLED,
             ReportStatus.CLOSED,
+            ReportStatus.EXPIRED,
         ):
             raise ValidationError("Cannot add verification questions while report is in recovery or closed.")
+
+        # Lock question set once any non-cancelled claim exists on this report
+        active_claim_exists = await self.db.scalar(
+            select(func.count(Claim.id)).where(
+                Claim.found_report_id == report.id,
+                Claim.status.notin_([ClaimStatus.CANCELLED]),
+            )
+        )
+        if (active_claim_exists or 0) > 0:
+            raise ValidationError(
+                "Cannot add custom verification questions after claims have been submitted against this report."
+            )
 
         cleaned = question_text.strip()
         if len(cleaned) < 5 or len(cleaned) > 500:
             raise ValidationError("Verification question must be between 5 and 500 characters.")
+
+        # Make sure default templates are materialized before enforcing the active question limit
+        total_count = await self.db.scalar(
+            select(func.count(VerificationQuestion.id)).where(
+                VerificationQuestion.report_id == report.id
+            )
+        )
+        if not total_count:
+            await self.ensure_default_questions_for_report(report)
 
         existing_count = await self.db.scalar(
             select(func.count(VerificationQuestion.id)).where(
@@ -377,15 +493,6 @@ class VerificationQuestionService:
         )
         if (existing_count or 0) >= 10:
             raise ValidationError("A report can have at most 10 active verification questions.")
-
-        # Make sure default templates are materialized before adding a custom one
-        total_count = await self.db.scalar(
-            select(func.count(VerificationQuestion.id)).where(
-                VerificationQuestion.report_id == report.id
-            )
-        )
-        if not total_count:
-            await self.ensure_default_questions_for_report(report)
 
         question = VerificationQuestion(
             report_id=report.id,
@@ -421,10 +528,14 @@ class VerificationQuestionService:
     ) -> VerificationQuestion:
         """Allow report owner (or Super Admin) to update/deactivate a question before claims lock it."""
         report = (
-            await self.db.execute(select(Report).where(Report.id == report_id))
+            await self.db.execute(
+                select(Report).where(Report.id == report_id).with_for_update()
+            )
         ).scalar_one_or_none()
         if not report:
             raise NotFoundError("Report not found.")
+        if report.type != ReportType.FOUND:
+            raise ValidationError("Verification questions are only supported on FOUND reports.")
 
         is_owner = str(report.user_id) == str(user.id)
         if not (is_owner or user.role == UserRole.SUPER_ADMIN):

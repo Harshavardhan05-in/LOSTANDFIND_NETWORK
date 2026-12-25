@@ -8,11 +8,12 @@ Security Officer evaluation workflows, appeals, and handover unlocks.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import uuid
 from datetime import datetime, timezone
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -29,11 +30,12 @@ from app.models.claim import (
     VerificationAnswer,
     VerificationQuestion,
 )
+from app.models.handover import HandoverRecord
 from app.models.match import AIMatch, MatchStatus
 from app.models.message import Conversation, ConversationStatus
 from app.models.notification import NotificationType
 from app.models.report import Report, ReportStatus, ReportType
-from app.models.user import SecurityOfficerProfile, User, UserRole
+from app.models.user import AccountStatus, SecurityOfficerProfile, User, UserRole
 from app.schemas.claim import (
     AppealReassignRequest,
     AppealReviewRequest,
@@ -53,6 +55,8 @@ from app.schemas.report import PrivateItemDetailResponse, ReportPhotoResponse
 from app.services.audit_service import AuditService
 from app.services.notification_service import NotificationService
 from app.services.storage_service import StorageService
+
+logger = logging.getLogger(__name__)
 
 
 _HISTORY_LABELS: dict[str, str] = {
@@ -218,7 +222,10 @@ class ClaimService:
     ) -> None:
         if not answers:
             return
-        q_ids = {ans.question_id for ans in answers}
+        q_ids_list = [ans.question_id for ans in answers]
+        q_ids = set(q_ids_list)
+        if len(q_ids) != len(q_ids_list):
+            raise ValidationError("Duplicate verification question IDs are not allowed.")
         q_res = await self.db.execute(
             select(VerificationQuestion.id).where(
                 VerificationQuestion.id.in_(q_ids),
@@ -1138,10 +1145,19 @@ class ClaimService:
         if original_reviewer_id is not None:
             excluded_ids.add(str(original_reviewer_id))
 
+        availability_rank = case(
+            (SecurityOfficerProfile.is_available == True, 0),  # noqa: E712
+            (SecurityOfficerProfile.id.is_(None), 1),
+            else_=2,
+        )
         res = await self.db.execute(
             select(User)
-            .where(User.role == UserRole.SECURITY_OFFICER)
-            .order_by(User.created_at.asc())
+            .outerjoin(SecurityOfficerProfile, SecurityOfficerProfile.user_id == User.id)
+            .where(
+                User.role == UserRole.SECURITY_OFFICER,
+                User.status == AccountStatus.ACTIVE,
+            )
+            .order_by(availability_rank.asc(), User.created_at.asc())
         )
         candidates = [u for u in res.scalars().all() if str(u.id) not in excluded_ids]
         return candidates[0].id if candidates else None
@@ -1221,26 +1237,42 @@ class ClaimService:
             await self.db.rollback()
             raise ValidationError("An active appeal is already pending review for this claim.")
 
-        # Attach optional private appeal evidence without removing any previous evidence
-        for file_bytes, filename in uploaded_files:
-            ev_id = uuid.uuid4()
-            stored = await run_in_threadpool(
-                StorageService.save_private_evidence,
-                file_bytes,
-                filename,
-                claim.id,
-                ev_id,
-            )
-            self.db.add(
-                ClaimEvidence(
-                    id=ev_id,
-                    claim_id=claim.id,
-                    evidence_type=evidence_type or "appeal_evidence",
-                    file_path=stored["file_path"],
-                    file_url=stored["file_url"],
-                    description=f"Appeal proof: {filename}",
+        # Attach optional private appeal evidence without removing any previous evidence.
+        # If any subsequent file save fails, clean up previously saved files and roll back.
+        saved_file_paths: list[str] = []
+        try:
+            for file_bytes, filename in uploaded_files:
+                ev_id = uuid.uuid4()
+                stored = await run_in_threadpool(
+                    StorageService.save_private_evidence,
+                    file_bytes,
+                    filename,
+                    claim.id,
+                    ev_id,
                 )
-            )
+                saved_file_paths.append(stored["file_path"])
+                self.db.add(
+                    ClaimEvidence(
+                        id=ev_id,
+                        claim_id=claim.id,
+                        evidence_type=evidence_type or "appeal_evidence",
+                        file_path=stored["file_path"],
+                        file_url=stored["file_url"],
+                        description=f"Appeal proof: {filename}",
+                    )
+                )
+        except Exception:
+            await self.db.rollback()
+            for file_path in saved_file_paths:
+                try:
+                    await run_in_threadpool(StorageService.delete_private_evidence_file, file_path)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up private appeal evidence file %s after upload error: %s",
+                        file_path,
+                        cleanup_exc,
+                    )
+            raise
 
         old_status = claim.status.value
         claim.status = ClaimStatus.APPEALED
@@ -1279,20 +1311,50 @@ class ClaimService:
                 commit=False,
             )
 
+        claim_id_val = claim.id
+        claimant_id_val = claimant.id
         await self.db.commit()
         await self.db.refresh(appeal)
+        appeal_response = self._serialize_appeal(appeal, is_staff=False, is_claimant=True)
 
         notif_service = NotificationService(self.db)
-        await notif_service.create_notification(
-            user_id=claimant.id,
-            title="Claim Appeal Received",
-            message="Your appeal has been submitted for independent second-level review.",
-            notification_type=NotificationType.CLAIM_UPDATED,
-            reference_type="claim",
-            reference_id=claim.id,
-        )
+        try:
+            await notif_service.create_notification(
+                user_id=claimant_id_val,
+                title="Claim Appeal Received",
+                message="Your appeal has been submitted for independent second-level review.",
+                notification_type=NotificationType.CLAIM_UPDATED,
+                reference_type="claim",
+                reference_id=claim_id_val,
+            )
+        except Exception as exc:
+            await self.db.rollback()
+            logger.warning(
+                "Failed to send appeal submission notification for claim %s: %s",
+                claim_id_val,
+                exc,
+            )
 
-        return self._serialize_appeal(appeal, is_staff=False, is_claimant=True)
+        if independent_reviewer_id is not None:
+            try:
+                await notif_service.create_notification(
+                    user_id=independent_reviewer_id,
+                    title="Second-Level Appeal Assigned",
+                    message="An ownership claim appeal has been assigned to you for independent review.",
+                    notification_type=NotificationType.CLAIM_UPDATED,
+                    reference_type="claim",
+                    reference_id=claim_id_val,
+                )
+            except Exception as exc:
+                await self.db.rollback()
+                logger.warning(
+                    "Failed to notify assigned appeal reviewer %s for claim %s: %s",
+                    independent_reviewer_id,
+                    claim_id_val,
+                    exc,
+                )
+
+        return appeal_response
 
     async def list_claim_appeals(
         self,
@@ -1329,21 +1391,34 @@ class ClaimService:
         if actor.role not in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN):
             raise ForbiddenError("Only Security Officers or Administrators can reassign appeals.")
 
-        stmt = select(Claim).options(*self._claim_load_options()).where(Claim.id == claim_id)
-        claim = (await self.db.execute(stmt.execution_options(populate_existing=True))).scalar_one_or_none()
+        stmt = (
+            select(Claim)
+            .options(*self._claim_load_options())
+            .where(Claim.id == claim_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        claim = (await self.db.execute(stmt)).scalar_one_or_none()
         if not claim:
             raise NotFoundError("Claim not found.")
 
         appeal = (
             await self.db.execute(
-                select(ClaimAppeal).where(
+                select(ClaimAppeal)
+                .where(
                     ClaimAppeal.id == appeal_id,
                     ClaimAppeal.claim_id == claim_id,
                 )
+                .with_for_update()
             )
         ).scalar_one_or_none()
         if not appeal:
             raise NotFoundError("Appeal not found for this claim.")
+
+        if claim.status != ClaimStatus.APPEALED:
+            raise ValidationError(
+                f"Cannot reassign appeal while claim is in {claim.status.value} status."
+            )
 
         status_val = appeal.status.value if hasattr(appeal.status, "value") else str(appeal.status)
         if status_val not in (AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value):
@@ -1362,6 +1437,8 @@ class ClaimService:
         ).scalar_one_or_none()
         if not target or target.role not in (UserRole.SECURITY_OFFICER, UserRole.SUPER_ADMIN):
             raise ValidationError("Target appeal reviewer must be an accredited Security Officer or Super Admin.")
+        if target.status != AccountStatus.ACTIVE:
+            raise ValidationError("Target appeal reviewer account is not active.")
 
         if self._is_conflict_party(claim, target.id):
             raise ForbiddenError("Cannot assign an appeal to the claimant or either report owner.")
@@ -1397,9 +1474,32 @@ class ClaimService:
             commit=False,
         )
 
+        claim_id_val = claim.id
+        target_id_val = target.id
         await self.db.commit()
         await self.db.refresh(appeal)
-        return self._serialize_appeal(appeal, is_staff=True, is_claimant=False)
+        appeal_response = self._serialize_appeal(appeal, is_staff=True, is_claimant=False)
+
+        notif_service = NotificationService(self.db)
+        try:
+            await notif_service.create_notification(
+                user_id=target_id_val,
+                title="Second-Level Appeal Assigned",
+                message="An ownership claim appeal has been assigned to you for independent review.",
+                notification_type=NotificationType.CLAIM_UPDATED,
+                reference_type="claim",
+                reference_id=claim_id_val,
+            )
+        except Exception as exc:
+            await self.db.rollback()
+            logger.warning(
+                "Failed to notify reassigned appeal reviewer %s for claim %s: %s",
+                target_id_val,
+                claim_id_val,
+                exc,
+            )
+
+        return appeal_response
 
     async def review_appeal(
         self,
@@ -1436,10 +1536,12 @@ class ClaimService:
 
         appeal = (
             await self.db.execute(
-                select(ClaimAppeal).where(
+                select(ClaimAppeal)
+                .where(
                     ClaimAppeal.id == appeal_id,
                     ClaimAppeal.claim_id == claim_id,
                 )
+                .with_for_update()
             )
         ).scalar_one_or_none()
         if not appeal:
@@ -1470,6 +1572,25 @@ class ClaimService:
         old_claim_status = claim.status.value
 
         if decision_raw == AppealStatus.OVERTURNED.value:
+            # Verify both linked reports remain eligible before overturning (never reopen closed/cancelled/expired/recovered).
+            eligible_report_statuses = (
+                ReportStatus.ACTIVE,
+                ReportStatus.SUBMITTED,
+                ReportStatus.RECOVERY_IN_PROGRESS,
+            )
+            if not claim.lost_report or not claim.found_report:
+                raise ValidationError(
+                    "Cannot overturn appeal because one or both linked reports are unavailable."
+                )
+            if claim.lost_report.status not in eligible_report_statuses:
+                raise ValidationError(
+                    f"Cannot overturn appeal because the lost report is {claim.lost_report.status.value}."
+                )
+            if claim.found_report.status not in eligible_report_statuses:
+                raise ValidationError(
+                    f"Cannot overturn appeal because the found report is {claim.found_report.status.value}."
+                )
+
             # Ensure no other approved/resolved claim exists for either report
             conflict_res = await self.db.execute(
                 select(Claim.id).where(
@@ -1489,10 +1610,15 @@ class ClaimService:
             appeal.status = AppealStatus.OVERTURNED
             claim.status = ClaimStatus.APPROVED
             claim.reviewed_at = now
-            if claim.lost_report:
-                claim.lost_report.status = ReportStatus.RECOVERY_IN_PROGRESS
-            if claim.found_report:
-                claim.found_report.status = ReportStatus.RECOVERY_IN_PROGRESS
+            claim.lost_report.status = ReportStatus.RECOVERY_IN_PROGRESS
+            claim.found_report.status = ReportStatus.RECOVERY_IN_PROGRESS
+
+            # Restore linked AIMatch status to CLAIMED when it had been reset to PENDING on rejection
+            if claim.match_id:
+                m_res = await self.db.execute(select(AIMatch).where(AIMatch.id == claim.match_id))
+                m_obj = m_res.scalar_one_or_none()
+                if m_obj and m_obj.status == MatchStatus.PENDING:
+                    m_obj.status = MatchStatus.CLAIMED
 
             # Unlock private conversation if absent
             conv_res = await self.db.execute(
@@ -1556,23 +1682,35 @@ class ClaimService:
                 commit=False,
             )
 
+        claim_id_val = claim.id
+        claimant_id_val = claim.claimant_id
+        reviewer_id_val = reviewer.id
+        reviewer_role_val = reviewer.role
         await self.db.commit()
 
         notif_service = NotificationService(self.db)
-        await notif_service.create_notification(
-            user_id=claim.claimant_id,
-            title=notif_title,
-            message=notif_msg,
-            notification_type=NotificationType.CLAIM_UPDATED,
-            reference_type="claim",
-            reference_id=claim.id,
-        )
+        try:
+            await notif_service.create_notification(
+                user_id=claimant_id_val,
+                title=notif_title,
+                message=notif_msg,
+                notification_type=NotificationType.CLAIM_UPDATED,
+                reference_type="claim",
+                reference_id=claim_id_val,
+            )
+        except Exception as exc:
+            await self.db.rollback()
+            logger.warning(
+                "Failed to send appeal decision notification for claim %s: %s",
+                claim_id_val,
+                exc,
+            )
 
         return await self.get_claim_by_id(
-            claim.id,
-            current_user_id=reviewer.id,
+            claim_id_val,
+            current_user_id=reviewer_id_val,
             is_staff=True,
-            user_role=reviewer.role,
+            user_role=reviewer_role_val,
         )
 
     # ── Verification History Timeline ─────────────────────────────────────────
@@ -1598,10 +1736,26 @@ class ClaimService:
             raise ForbiddenError("You are not authorized to view this claim's verification history.")
 
         effective_staff = is_reviewer
-        query = select(AuditLog).where(
+        handover_ids_res = await self.db.execute(
+            select(HandoverRecord.id).where(HandoverRecord.claim_id == claim.id)
+        )
+        handover_ids = list(handover_ids_res.scalars().all())
+        claim_filter = and_(
             AuditLog.resource_type == "claim",
             AuditLog.resource_id == claim.id,
         )
+        if handover_ids:
+            query = select(AuditLog).where(
+                or_(
+                    claim_filter,
+                    and_(
+                        AuditLog.resource_type == "handover",
+                        AuditLog.resource_id.in_(handover_ids),
+                    ),
+                )
+            )
+        else:
+            query = select(AuditLog).where(claim_filter)
         if not effective_staff and not is_claimant and is_finder:
             query = query.where(AuditLog.action.in_(_FINDER_VISIBLE_HISTORY_ACTIONS))
 

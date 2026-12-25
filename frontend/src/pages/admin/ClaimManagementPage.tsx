@@ -226,25 +226,38 @@ export const ClaimManagementPage: React.FC = () => {
                     <FileText className="w-3.5 h-3.5 mr-1" />
                     <span>Inspect Evidence</span>
                   </Button>
-                  {c.status !== 'approved' && (
-                    <Button 
-                      variant="primary" 
-                      size="sm" 
+                  {c.status === 'appealed' ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
                       className="font-bold text-xs"
-                      onClick={() => handleDecision(c.id, 'approved')}
+                      onClick={() => handleInspectClaim(c)}
                     >
-                      <span>Approve</span>
+                      <span>Review Appeal</span>
                     </Button>
-                  )}
-                  {c.status !== 'rejected' && (
-                    <Button 
-                      variant="danger" 
-                      size="sm" 
-                      className="font-bold text-xs"
-                      onClick={() => handleDecision(c.id, 'rejected')}
-                    >
-                      <span>Reject</span>
-                    </Button>
+                  ) : (
+                    <>
+                      {c.status !== 'approved' && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          className="font-bold text-xs"
+                          onClick={() => handleDecision(c.id, 'approved')}
+                        >
+                          <span>Approve</span>
+                        </Button>
+                      )}
+                      {c.status !== 'rejected' && (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          className="font-bold text-xs"
+                          onClick={() => handleDecision(c.id, 'rejected')}
+                        >
+                          <span>Reject</span>
+                        </Button>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -429,11 +442,24 @@ export const ClaimManagementPage: React.FC = () => {
                         className="rounded-xl bg-[#24151D] border border-[#E9C68A]/40 px-3 py-1.5 text-xs text-[#F4EAD8]"
                       >
                         <option value="">Select independent officer...</option>
-                        {officers.map((off: any) => (
-                          <option key={off.id} value={off.id}>
-                            {off.name} ({off.badge_number})
-                          </option>
-                        ))}
+                        {officers
+                          .filter((off: any) => {
+                            const activeAppeal = (selectedClaim.appeals || []).find(
+                              (ap: any) => ap.status === 'submitted' || ap.status === 'under_review'
+                            );
+                            if (activeAppeal?.original_reviewer_id && off.id === activeAppeal.original_reviewer_id) {
+                              return false;
+                            }
+                            if (off.status && off.status !== 'active') {
+                              return false;
+                            }
+                            return true;
+                          })
+                          .map((off: any) => (
+                            <option key={off.id} value={off.id}>
+                              {off.name} ({off.badge_number})
+                            </option>
+                          ))}
                       </select>
                       <Button variant="outline" size="sm" onClick={handleReassignAppeal} disabled={!reassignOfficerId}>
                         Reassign Appeal

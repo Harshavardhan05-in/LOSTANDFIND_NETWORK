@@ -740,9 +740,11 @@ export const ClaimsPage: React.FC = () => {
                         variant="outline"
                         size="sm"
                         className="border-[#E9C68A]/40 text-[#E9C68A] text-xs font-bold shrink-0"
-                        onClick={() =>
-                          setActiveAppealClaimId((prev) => (prev === claim.id ? null : claim.id))
-                        }
+                        onClick={() => {
+                          setAppealReason('');
+                          setAppealFiles([]);
+                          setActiveAppealClaimId((prev) => (prev === claim.id ? null : claim.id));
+                        }}
                       >
                         {activeAppealClaimId === claim.id ? 'Close Appeal Form' : 'Appeal Decision'}
                       </Button>

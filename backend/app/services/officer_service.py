@@ -152,12 +152,18 @@ class OfficerService:
         if claim.status in (
             ClaimStatus.APPROVED,
             ClaimStatus.REJECTED,
+            ClaimStatus.APPEALED,
             ClaimStatus.RESOLVED,
             ClaimStatus.CANCELLED,
         ):
+            detail = (
+                "Appealed claims must be reassigned through the appeal reassignment workflow."
+                if claim.status == ClaimStatus.APPEALED
+                else f"Cannot assign claim in {claim.status.value} status"
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot assign claim in {claim.status.value} status",
+                detail=detail,
             )
 
         lost_report = (

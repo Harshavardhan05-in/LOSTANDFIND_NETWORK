@@ -474,3 +474,35 @@ class StorageService:
         if not full_path.exists() or not full_path.is_file():
             raise StorageError("Private evidence file not found on storage.")
         return full_path.read_bytes(), _infer_mime(full_path.name)
+
+    @classmethod
+    def delete_private_evidence_file(cls, file_path: str) -> None:
+        """Best-effort deletion of a saved private evidence asset on rollback/cleanup."""
+        if not file_path:
+            return
+        if file_path.startswith("cloudinary:"):
+            parts = file_path.split(":", 3)
+            if len(parts) != 4:
+                return
+            _, resource_type, delivery_type, public_id = parts
+            try:
+                cls.configure_cloudinary()
+                import cloudinary.uploader
+
+                cloudinary.uploader.destroy(
+                    public_id,
+                    resource_type=resource_type,
+                    type=delivery_type,
+                    invalidate=True,
+                )
+            except Exception as exc:
+                logger.warning("Failed to delete Cloudinary private evidence %s: %s", public_id, exc)
+            return
+
+        try:
+            base_dir = cls.get_private_evidence_base_dir().resolve()
+            full_path = (base_dir / file_path).resolve()
+            if full_path.is_relative_to(base_dir) and full_path.exists() and full_path.is_file():
+                full_path.unlink()
+        except Exception as exc:
+            logger.warning("Failed to delete local private evidence %s: %s", file_path, exc)

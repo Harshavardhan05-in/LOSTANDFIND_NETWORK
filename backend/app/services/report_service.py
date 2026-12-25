@@ -175,7 +175,7 @@ class ReportService:
         report: Report,
         current_user: User | None,
     ) -> bool:
-        """Return True if a Security Officer is conflicted on or restricted from this found report."""
+        """Return True if a Security Officer is conflicted on, recused from, or restricted from this found report."""
         if not current_user or current_user.role != UserRole.SECURITY_OFFICER:
             return False
         if str(report.user_id) == str(current_user.id):
@@ -183,21 +183,69 @@ class ReportService:
         if report.type != ReportType.FOUND:
             return False
 
+        from app.models.claim import AppealStatus
+
         claims_res = await self.db.execute(
-            select(Claim.claimant_id, Claim.assigned_officer_id).where(
-                Claim.found_report_id == report.id
-            )
+            select(Claim)
+            .options(selectinload(Claim.appeals))
+            .where(Claim.found_report_id == report.id)
         )
-        rows = claims_res.all()
-        if not rows:
+        claims = list(claims_res.scalars().all())
+        if not claims:
             return False
+
         uid = str(current_user.id)
-        if any(str(cid) == uid for cid, _ in rows):
+        # Never allow a claimant-officer to peek at the found owner's private details
+        if any(str(c.claimant_id) == uid for c in claims):
             return True
-        has_accessible_claim = any(
-            assigned_id is None or str(assigned_id) == uid
-            for _, assigned_id in rows
-        )
+
+        has_active_appeal = False
+        has_accessible_appeal = False
+        has_accessible_claim = False
+        for c in claims:
+            appeals = list(getattr(c, "appeals", None) or [])
+            active_appeal = next(
+                (
+                    ap
+                    for ap in appeals
+                    if (ap.status.value if hasattr(ap.status, "value") else str(ap.status))
+                    in (AppealStatus.SUBMITTED.value, AppealStatus.UNDER_REVIEW.value)
+                ),
+                None,
+            )
+            if active_appeal is not None:
+                has_active_appeal = True
+                is_original_reviewer = (
+                    active_appeal.original_reviewer_id is not None
+                    and str(active_appeal.original_reviewer_id) == uid
+                )
+                if is_original_reviewer:
+                    # Recused original reviewer must NOT retain direct access during active appeal
+                    return True
+                if active_appeal.assigned_reviewer_id is not None:
+                    if str(active_appeal.assigned_reviewer_id) == uid:
+                        has_accessible_appeal = True
+                else:
+                    has_accessible_appeal = True
+                continue
+
+            if appeals:
+                latest = appeals[0]
+                if (
+                    (latest.decided_by_id is not None and str(latest.decided_by_id) == uid)
+                    or (latest.assigned_reviewer_id is not None and str(latest.assigned_reviewer_id) == uid)
+                ):
+                    has_accessible_claim = True
+                    continue
+
+            if c.assigned_officer_id is None or str(c.assigned_officer_id) == uid:
+                has_accessible_claim = True
+
+        # While any appeal is active on this found report, only the assigned second-level reviewer
+        # (or non-recused officer when unassigned) may access private details or reporter contact.
+        if has_active_appeal:
+            return not has_accessible_appeal
+
         return not has_accessible_claim
 
     async def get_report_by_id(
