@@ -2,7 +2,7 @@ import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 import { useAuthStore } from '@/stores/authStore';
 import { API_BASE_URL } from '@/lib/constants';
 
-export const DEFAULT_API_TIMEOUT_MS = 15000;
+export const DEFAULT_API_TIMEOUT_MS = 60000;
 export const MULTIPART_UPLOAD_TIMEOUT_MS = 60000;
 
 export const api = axios.create({
