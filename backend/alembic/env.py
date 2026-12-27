@@ -3,8 +3,8 @@ from configparser import ConfigParser
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
-from sqlalchemy.engine import Connection
+from sqlalchemy import create_engine, pool
+from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import settings
@@ -30,6 +30,63 @@ target_metadata = Base.metadata
 _INI_DEFAULT_URL = "postgresql+asyncpg://findnest:findnest_dev@localhost:5432/findnest"
 
 
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_ASYNC_SSL_TO_SSLMODE = {
+    "require": "require",
+    "true": "require",
+    "1": "require",
+    "disable": "disable",
+    "false": "disable",
+    "0": "disable",
+    "prefer": "prefer",
+    "verify-ca": "verify-ca",
+    "verify-full": "verify-full",
+}
+
+
+def _is_postgres_url(raw_url: str) -> bool:
+    """Return True if the URL targets PostgreSQL (async or sync driver)."""
+    return make_url(raw_url).get_backend_name() == "postgresql"
+
+
+def _to_sync_postgres_url(raw_url: str) -> str:
+    """Convert any PostgreSQL URL (e.g. asyncpg) to postgresql+psycopg2 safely.
+
+    Preserves the original hostname (required for TLS SNI and certificate verification),
+    credentials, port, database name, and unrelated query parameters. Translates asyncpg's
+    `ssl` query parameter to libpq's `sslmode` and defaults non-local hosts to `sslmode=require`.
+    """
+    url = make_url(raw_url)
+    if url.get_backend_name() != "postgresql":
+        return raw_url
+
+    query = dict(url.query)
+    raw_ssl = query.pop("ssl", None)
+    if "sslmode" not in query:
+        if raw_ssl is not None:
+            ssl_val = raw_ssl[0] if isinstance(raw_ssl, (tuple, list)) else raw_ssl
+            mapped = _ASYNC_SSL_TO_SSLMODE.get(str(ssl_val).strip().lower())
+            if mapped:
+                query["sslmode"] = mapped
+        elif (url.host or "").lower() not in _LOCAL_HOSTS and url.host:
+            query["sslmode"] = "require"
+
+    return url.set(drivername="postgresql+psycopg2", query=query).render_as_string(
+        hide_password=False
+    )
+
+
+def _postgres_connect_args() -> dict[str, int]:
+    """Timeout and TCP keepalive tuning for psycopg2 migrations over remote TLS links."""
+    return {
+        "connect_timeout": 30,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
+
+
 def _resolve_migration_url() -> str:
     """Resolve Alembic target URL safely without exposing credentials.
 
@@ -52,7 +109,8 @@ def _resolve_migration_url() -> str:
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = _resolve_migration_url()
+    raw_url = _resolve_migration_url()
+    url = _to_sync_postgres_url(raw_url) if _is_postgres_url(raw_url) else raw_url
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -71,12 +129,25 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-async def run_async_migrations() -> None:
-    """In this scenario we need to create an Engine
-    and associate a connection with the context.
-    """
+def run_sync_postgres_migrations(raw_url: str) -> None:
+    """Run PostgreSQL migrations synchronously via psycopg2 with TLS + TCP keepalives."""
+    sync_url = _to_sync_postgres_url(raw_url)
+    connectable = create_engine(
+        sync_url,
+        poolclass=pool.NullPool,
+        connect_args=_postgres_connect_args(),
+    )
+    try:
+        with connectable.connect() as connection:
+            do_run_migrations(connection)
+    finally:
+        connectable.dispose()
+
+
+async def run_async_migrations(raw_url: str) -> None:
+    """Run async SQLite (e.g. sqlite+aiosqlite) or other async dialect migrations."""
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = _resolve_migration_url()
+    configuration["sqlalchemy.url"] = raw_url
 
     connectable = async_engine_from_config(
         configuration,
@@ -91,8 +162,23 @@ async def run_async_migrations() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
-    asyncio.run(run_async_migrations())
+    """Run migrations in 'online' mode (psycopg2 for PostgreSQL, async for aiosqlite)."""
+    raw_url = _resolve_migration_url()
+    if _is_postgres_url(raw_url):
+        run_sync_postgres_migrations(raw_url)
+        return
+
+    parsed = make_url(raw_url)
+    if parsed.drivername.endswith("+aiosqlite"):
+        asyncio.run(run_async_migrations(raw_url))
+        return
+
+    connectable = create_engine(raw_url, poolclass=pool.NullPool)
+    try:
+        with connectable.connect() as connection:
+            do_run_migrations(connection)
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

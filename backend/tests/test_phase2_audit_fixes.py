@@ -750,10 +750,17 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     db_file = tmp_path / "alembic_override.db"
     local_url = f"sqlite+aiosqlite:///{db_file.as_posix()}"
 
-    # Seed minimal baseline tables so 20261222_01, 20261222_02, and 20261225_01 run cleanly
+    # Seed minimal baseline tables so 20261222_01, 20261222_02, 20261225_01, and 20261227_01 run cleanly
     con = sqlite3.connect(str(db_file))
     con.execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
-    con.execute("CREATE TABLE reports (id TEXT PRIMARY KEY, status TEXT)")
+    con.execute(
+        "CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, icon TEXT, parent_id TEXT, is_active INTEGER NOT NULL, display_order INTEGER NOT NULL)"
+    )
+    con.execute(
+        "INSERT INTO categories (id, name, slug, icon, parent_id, is_active, display_order) VALUES (?, ?, ?, ?, NULL, 1, 0)",
+        ("30e56d1dc7ac4474b5b19f76977bb1d2", "General", "general", "Package"),
+    )
+    con.execute("CREATE TABLE reports (id TEXT PRIMARY KEY, status TEXT, category_id TEXT, subcategory_id TEXT)")
     con.execute("CREATE TABLE claims (id TEXT PRIMARY KEY, status TEXT)")
     con.execute(
         "CREATE TABLE verification_questions (id TEXT PRIMARY KEY, report_id TEXT, question_text TEXT, display_order INTEGER)"
@@ -779,9 +786,10 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     ca_idx = {r[1] for r in con.execute("PRAGMA index_list('claim_appeals')").fetchall()}
     user_cols = {r[1] for r in con.execute("PRAGMA table_info('users')").fetchall()}
     audit_cols = {r[1] for r in con.execute("PRAGMA table_info('audit_logs')").fetchall()}
+    cat_slugs = {r[0] for r in con.execute("SELECT slug FROM categories").fetchall()}
     con.close()
 
-    assert version == "20261225_01_admin_control"
+    assert version == "20261227_01_seed_cats"
     assert len(version) <= 32
     assert "claim_appeals" in tables
     assert "deleted_records" in tables
@@ -790,6 +798,15 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     assert {"actor_email", "actor_name", "actor_role", "entity_label", "outcome", "request_id", "prev_hash", "entry_hash"}.issubset(audit_cols)
     assert "uq_verification_questions_report_template" in vq_idx
     assert "uq_claim_active_appeal" in ca_idx
+    assert "general" in cat_slugs
+    assert "wallets-money" in cat_slugs
+    assert len(cat_slugs) == 11
+
+    command.downgrade(cfg, "20261225_01_admin_control")
+    con = sqlite3.connect(str(db_file))
+    cat_slugs_after_seed_down = {r[0] for r in con.execute("SELECT slug FROM categories").fetchall()}
+    con.close()
+    assert cat_slugs_after_seed_down == {"general"}
 
     command.downgrade(cfg, "20261222_02_verify_improve")
     con = sqlite3.connect(str(db_file))
@@ -805,3 +822,74 @@ def test_alembic_env_respects_explicit_local_url_override(tmp_path: Path):
     assert "claim_appeals" not in tables_after
 
     command.upgrade(cfg, "head")
+
+
+def test_alembic_postgres_url_conversion_and_keepalive_tuning():
+    """Verify PostgreSQL asyncpg URLs convert safely to psycopg2 preserving host/TLS without touching SQLite."""
+    import ast
+    from sqlalchemy.engine import make_url
+
+    env_path = Path(__file__).resolve().parent.parent / "alembic" / "env.py"
+    source = env_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(env_path))
+    helper_names = {
+        "_LOCAL_HOSTS",
+        "_ASYNC_SSL_TO_SSLMODE",
+        "_is_postgres_url",
+        "_to_sync_postgres_url",
+        "_postgres_connect_args",
+    }
+    ns = {"make_url": make_url}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in helper_names:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(env_path), "exec"), ns)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id in helper_names for t in node.targets
+        ):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(env_path), "exec"), ns)
+
+    is_pg = ns["_is_postgres_url"]
+    to_sync = ns["_to_sync_postgres_url"]
+    connect_args = ns["_postgres_connect_args"]()
+
+    # Remote asyncpg URL without query params -> psycopg2 + original host + sslmode=require
+    remote = to_sync("postgresql+asyncpg://u:p%40ss@db.example.render.com:5432/findnest_db")
+    parsed_remote = make_url(remote)
+    assert parsed_remote.drivername == "postgresql+psycopg2"
+    assert parsed_remote.host == "db.example.render.com"
+    assert parsed_remote.port == 5432
+    assert parsed_remote.database == "findnest_db"
+    assert parsed_remote.username == "u"
+    assert parsed_remote.password == "p@ss"
+    assert parsed_remote.query["sslmode"] == "require"
+    assert "ssl" not in parsed_remote.query
+
+    # asyncpg ssl=require translated cleanly to sslmode=require
+    with_ssl = make_url(to_sync("postgresql+asyncpg://u:p@db.example.render.com/db?ssl=require"))
+    assert with_ssl.drivername == "postgresql+psycopg2"
+    assert with_ssl.query["sslmode"] == "require"
+    assert "ssl" not in with_ssl.query
+
+    # Explicit sslmode preserved (verify-full)
+    with_verify = make_url(
+        to_sync("postgresql+asyncpg://u:p@db.example.render.com/db?sslmode=verify-full&application_name=alembic")
+    )
+    assert with_verify.query["sslmode"] == "verify-full"
+    assert with_verify.query["application_name"] == "alembic"
+
+    # Local PostgreSQL converted to psycopg2 without forcing sslmode=require
+    local_pg = make_url(to_sync("postgresql+asyncpg://u:p@localhost:5432/localdb"))
+    assert local_pg.drivername == "postgresql+psycopg2"
+    assert "sslmode" not in local_pg.query
+
+    # SQLite URL left completely untouched
+    sqlite_url = "sqlite+aiosqlite:///C:/tmp/test.db"
+    assert is_pg(sqlite_url) is False
+    assert to_sync(sqlite_url) == sqlite_url
+
+    # Timeout and TCP keepalives configured
+    assert connect_args["connect_timeout"] == 30
+    assert connect_args["keepalives"] == 1
+    assert connect_args["keepalives_idle"] == 30
+    assert connect_args["keepalives_interval"] == 10
+    assert connect_args["keepalives_count"] == 5
